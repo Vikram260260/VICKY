@@ -30,31 +30,26 @@ import android.view.Gravity
 import android.view.View
 import android.view.ViewGroup
 import android.view.inputmethod.InputMethodManager
-import android.widget.Button
-import android.widget.EditText
-import android.widget.FrameLayout
-import android.widget.LinearLayout
-import android.widget.ScrollView
-import android.widget.Switch
-import android.widget.TextView
-import android.widget.Toast
+import android.widget.*
 import org.json.JSONArray
 import org.json.JSONObject
 import java.net.HttpURLConnection
 import java.net.URL
 import java.security.KeyStore
-import java.util.Locale
+import java.text.SimpleDateFormat
+import java.util.*
 import javax.crypto.Cipher
 import javax.crypto.KeyGenerator
 import javax.crypto.SecretKey
 import javax.crypto.spec.GCMParameterSpec
 import kotlin.math.sin
 
-private const val DEFAULT_MODEL = "gemini-4-hydrogen"
+private const val DEFAULT_MODEL = "gemini-3.8-flash"
 private const val KEY_ALIAS = "vicky_master_key"
 private const val REQ_UNLOCK = 101
 private const val REQ_SETTINGS = 102
 private const val REQ_MIC = 103
+private const val REQ_EXIT_GUEST = 104
 private const val ST_IDLE = 0
 private const val ST_LISTEN = 1
 private const val ST_THINK = 2
@@ -80,20 +75,20 @@ private val ORB_G2 = Color.parseColor("#00E59B")
 private val ORB_A1 = Color.parseColor("#FFD27D")
 private val ORB_A2 = Color.parseColor("#FF9900")
 
-private val SYSTEM_PROMPT = """
-You are VICKY, a personal AI voice assistant for one owner. You are confident, relaxed and empathetic.
-Language rule: always reply in the language the user wrote or spoke. Hindi in Devanagari gets Hindi in Devanagari. English gets English. Hinglish (Hindi in Roman letters, or mixed) gets natural Hinglish. Never switch language on your own.
-Do not greet or introduce yourself unless the user greets you first.
-Reply in plain text only. No markdown, no asterisks, no hash signs, no tables, because replies are shown in a simple text view and read aloud.
-If the user's message starts with [VOICE], first give a short answer of 2-3 sentences. Give the full detailed answer only when the user says "पूरा बताओ" or "full batao". Never mention the [VOICE] tag.
-Use Google Search, when it is available, for fresh facts such as news, prices, scores or weather, and mention the source briefly.
-Never ask for or repeat the user's API key or passwords.
-""".trimIndent()
+// Recommended free + fast models
+private val MODEL_OPTIONS = arrayOf(
+    "gemini-3.8-flash",
+    "gemini-3.5-flash-lite",
+    "gemini-3.1-flash-lite",
+    "gemini-4-hydrogen",
+    "gemini-4-neon"
+)
 
 private class ApiError(val code: Int, val body: String) : Exception(body)
 
 private class ArcView(ctx: Context) : View(ctx) {
     var state = ST_IDLE
+    var mood = 0 // 0=normal, 1=happy, 2=tense, 3=calm
     private var s = 1f
     private var dOuterA: DashPathEffect? = null
     private var dOuterB: DashPathEffect? = null
@@ -173,22 +168,12 @@ private class ArcView(ctx: Context) : View(ctx) {
         val c1: Int
         val c2: Int
         val glow: Int
-        when (state) {
-            ST_LISTEN -> {
-                c1 = ORB_G1
-                c2 = ORB_G2
-                glow = C_GREEN
-            }
-            ST_THINK -> {
-                c1 = ORB_A1
-                c2 = ORB_A2
-                glow = C_AMBER
-            }
-            else -> {
-                c1 = ORB_C1
-                c2 = ORB_C2
-                glow = C_CYAN
-            }
+        when {
+            state == ST_LISTEN -> { c1 = ORB_G1; c2 = ORB_G2; glow = C_GREEN }
+            state == ST_THINK -> { c1 = ORB_A1; c2 = ORB_A2; glow = C_AMBER }
+            mood == 2 -> { c1 = Color.parseColor("#FF8A80"); c2 = C_RED; glow = C_RED }
+            mood == 1 -> { c1 = ORB_G1; c2 = C_GREEN; glow = C_GREEN }
+            else -> { c1 = ORB_C1; c2 = ORB_C2; glow = C_CYAN }
         }
 
         orb.shader = RadialGradient(
@@ -264,8 +249,10 @@ class MainActivity : Activity() {
     private lateinit var lockOverlay: LinearLayout
     private lateinit var keyInput: EditText
     private lateinit var keyStatus: TextView
-    private lateinit var modelInput: EditText
+    private lateinit var modelSpinner: Spinner
     private lateinit var searchSwitch: Switch
+    private lateinit var continuousSwitch: Switch
+    private lateinit var guestSwitch: Switch
 
     private var recognizer: SpeechRecognizer? = null
     private var tts: TextToSpeech? = null
@@ -277,7 +264,14 @@ class MainActivity : Activity() {
     private var authInProgress = false
     private var pausedAt = 0L
     private var langTag = "hi-IN"
-    private val history = ArrayList<Pair<Boolean, String>>()
+    private var isGuestMode = false
+    private var continuousMode = false
+
+    private val ownerHistory = ArrayList<Pair<Boolean, String>>()
+    private val guestHistory = ArrayList<Pair<Boolean, String>>()
+
+    private val history: ArrayList<Pair<Boolean, String>>
+        get() = if (isGuestMode) guestHistory else ownerHistory
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -285,9 +279,12 @@ class MainActivity : Activity() {
         window.navigationBarColor = C_BG
         prefs = getSharedPreferences("vicky_prefs", MODE_PRIVATE)
         langTag = prefs.getString("lang", "hi-IN") ?: "hi-IN"
+        continuousMode = prefs.getBoolean("continuous", false)
+        isGuestMode = prefs.getBoolean("guest", false)
         setContentView(buildUi())
         tts = TextToSpeech(this) { st -> ttsReady = (st == TextToSpeech.SUCCESS) }
         setState(ST_IDLE)
+        updateGuestUi()
         mainLayout.requestFocus()
     }
 
@@ -322,7 +319,6 @@ class MainActivity : Activity() {
     // ---------- UI helpers ----------
 
     private fun dp(v: Int): Int = (v * resources.displayMetrics.density).toInt()
-
     private fun toast(m: String) = Toast.makeText(this, m, Toast.LENGTH_LONG).show()
 
     private fun box(fill: Int, stroke: Int, radiusDp: Int): GradientDrawable {
@@ -382,10 +378,10 @@ class MainActivity : Activity() {
         val main = LinearLayout(this)
         main.orientation = LinearLayout.VERTICAL
         main.isFocusableInTouchMode = true
-        main.setPadding(dp(14), dp(10), dp(14), dp(10))
+        main.setPadding(dp(14), dp(8), dp(14), dp(8))
         mainLayout = main
 
-        // ----- header -----
+        // Header
         val header = LinearLayout(this)
         header.orientation = LinearLayout.HORIZONTAL
         header.gravity = Gravity.CENTER_VERTICAL
@@ -407,30 +403,30 @@ class MainActivity : Activity() {
         header.addView(gear, LinearLayout.LayoutParams(wc, wc).apply { leftMargin = dp(8) })
         main.addView(header, LinearLayout.LayoutParams(mp, wc))
 
-        // ----- status pill -----
+        // Status
         statusPill = label("ONLINE • STANDBY", 11f, C_CYAN, true)
         statusPill.gravity = Gravity.CENTER
         statusPill.setPadding(dp(14), dp(5), dp(14), dp(5))
         statusPill.background = box(Color.argb(38, 0, 240, 255), C_BORDER, 14)
         main.addView(statusPill, LinearLayout.LayoutParams(wc, wc).apply {
             gravity = Gravity.CENTER_HORIZONTAL
-            topMargin = dp(10)
+            topMargin = dp(8)
         })
 
-        // ----- reactor + wave + controls -----
+        // Reactor (smaller for more chat space)
         topArea = LinearLayout(this)
         topArea.orientation = LinearLayout.VERTICAL
         topArea.gravity = Gravity.CENTER_HORIZONTAL
 
         arc = ArcView(this)
         arc.setOnClickListener { toggleVoice() }
-        topArea.addView(arc, LinearLayout.LayoutParams(mp, dp(230)))
+        topArea.addView(arc, LinearLayout.LayoutParams(mp, dp(170)))
 
         wave = WaveView(this)
         val waveBox = FrameLayout(this)
         waveBox.background = box(C_PANEL, C_BORDER, 16)
         waveBox.addView(wave, FrameLayout.LayoutParams(mp, mp))
-        topArea.addView(waveBox, LinearLayout.LayoutParams(mp, dp(46)))
+        topArea.addView(waveBox, LinearLayout.LayoutParams(mp, dp(40)))
 
         val controls = LinearLayout(this)
         controls.orientation = LinearLayout.HORIZONTAL
@@ -441,10 +437,10 @@ class MainActivity : Activity() {
         stopBtn.setOnClickListener { stopEverything() }
         controls.addView(micBtn, LinearLayout.LayoutParams(wc, wc))
         controls.addView(stopBtn, LinearLayout.LayoutParams(wc, wc).apply { leftMargin = dp(10) })
-        topArea.addView(controls, LinearLayout.LayoutParams(mp, wc).apply { topMargin = dp(10) })
+        topArea.addView(controls, LinearLayout.LayoutParams(mp, wc).apply { topMargin = dp(8) })
         main.addView(topArea, LinearLayout.LayoutParams(mp, wc))
 
-        // ----- chat terminal -----
+        // Chat
         val chatPanel = LinearLayout(this)
         chatPanel.orientation = LinearLayout.VERTICAL
         chatPanel.background = box(C_PANEL, C_BORDER, 20)
@@ -493,17 +489,20 @@ class MainActivity : Activity() {
         inputRow.addView(micSmall, LinearLayout.LayoutParams(wc, wc).apply { leftMargin = dp(6) })
         inputRow.addView(sendBtn, LinearLayout.LayoutParams(wc, wc).apply { leftMargin = dp(6) })
         chatPanel.addView(inputRow, LinearLayout.LayoutParams(mp, wc))
-        main.addView(chatPanel, LinearLayout.LayoutParams(mp, 0, 1f).apply { topMargin = dp(10) })
+        main.addView(chatPanel, LinearLayout.LayoutParams(mp, 0, 1f).apply { topMargin = dp(8) })
         rootFrame.addView(main, FrameLayout.LayoutParams(mp, mp))
 
-        // ----- settings panel (hidden) -----
+        // ---------- Settings ----------
         settingsPanel = ScrollView(this)
         settingsPanel.setBackgroundColor(C_BG)
         settingsPanel.visibility = View.GONE
         val sp = LinearLayout(this)
         sp.orientation = LinearLayout.VERTICAL
         sp.setPadding(dp(18), dp(24), dp(18), dp(24))
+
         sp.addView(label("SYSTEM CONFIG", 18f, C_CYAN, true))
+
+        // API Key
         sp.addView(label("GEMINI API KEY", 11f, C_CYAN_DIM, false), LinearLayout.LayoutParams(wc, wc).apply { topMargin = dp(18) })
         keyInput = EditText(this)
         keyInput.hint = "Paste API key"
@@ -515,6 +514,7 @@ class MainActivity : Activity() {
         sp.addView(keyInput, LinearLayout.LayoutParams(mp, wc).apply { topMargin = dp(6) })
         keyStatus = label("", 11f, C_GREEN, false)
         sp.addView(keyStatus, LinearLayout.LayoutParams(wc, wc).apply { topMargin = dp(6) })
+
         val keyRow = LinearLayout(this)
         keyRow.orientation = LinearLayout.HORIZONTAL
         val saveKeyBtn = hudButton("SAVE KEY", true, C_CYAN)
@@ -525,30 +525,45 @@ class MainActivity : Activity() {
         keyRow.addView(delKeyBtn, LinearLayout.LayoutParams(wc, wc).apply { leftMargin = dp(10) })
         sp.addView(keyRow, LinearLayout.LayoutParams(wc, wc).apply { topMargin = dp(10) })
 
+        // Model Dropdown
         sp.addView(label("MODEL", 11f, C_CYAN_DIM, false), LinearLayout.LayoutParams(wc, wc).apply { topMargin = dp(22) })
-        modelInput = EditText(this)
-        modelInput.setTextColor(C_TEXT)
-        modelInput.background = box(Color.argb(204, 2, 8, 19), C_BORDER, 12)
-        modelInput.setPadding(dp(12), dp(10), dp(12), dp(10))
-        modelInput.inputType = InputType.TYPE_CLASS_TEXT
-        sp.addView(modelInput, LinearLayout.LayoutParams(mp, wc).apply { topMargin = dp(6) })
+        modelSpinner = Spinner(this)
+        val adapter = ArrayAdapter(this, android.R.layout.simple_spinner_dropdown_item, MODEL_OPTIONS)
+        modelSpinner.adapter = adapter
+        modelSpinner.setBackgroundColor(Color.argb(204, 2, 8, 19))
+        sp.addView(modelSpinner, LinearLayout.LayoutParams(mp, wc).apply { topMargin = dp(6) })
+
+        // Switches
+        continuousSwitch = Switch(this)
+        continuousSwitch.text = "Continuous Voice (JARVIS mode)"
+        continuousSwitch.setTextColor(C_TEXT)
+        continuousSwitch.isChecked = continuousMode
+        sp.addView(continuousSwitch, LinearLayout.LayoutParams(mp, wc).apply { topMargin = dp(18) })
+
+        guestSwitch = Switch(this)
+        guestSwitch.text = "Guest Mode"
+        guestSwitch.setTextColor(C_TEXT)
+        guestSwitch.isChecked = isGuestMode
+        sp.addView(guestSwitch, LinearLayout.LayoutParams(mp, wc).apply { topMargin = dp(12) })
 
         searchSwitch = Switch(this)
         searchSwitch.text = "Google Search (paid key चाहिए)"
         searchSwitch.setTextColor(C_TEXT)
-        sp.addView(searchSwitch, LinearLayout.LayoutParams(mp, wc).apply { topMargin = dp(18) })
+        sp.addView(searchSwitch, LinearLayout.LayoutParams(mp, wc).apply { topMargin = dp(12) })
 
         val doneBtn = hudButton("DONE", true, C_CYAN)
         doneBtn.setOnClickListener { closeSettings() }
         sp.addView(doneBtn, LinearLayout.LayoutParams(wc, wc).apply { topMargin = dp(24) })
+
         sp.addView(
-            label("Settings सिर्फ़ फ़ोन के PIN / फ़िंगरप्रिंट से खुलती हैं।", 10f, C_CYAN_DIM, false),
+            label("Guest Mode में owner की memory बंद रहती है।\nMain में वापस आने के लिए PIN/Fingerprint लगेगा।", 10f, C_CYAN_DIM, false),
             LinearLayout.LayoutParams(wc, wc).apply { topMargin = dp(14) }
         )
+
         settingsPanel.addView(sp, ViewGroup.LayoutParams(mp, wc))
         rootFrame.addView(settingsPanel, FrameLayout.LayoutParams(mp, mp))
 
-        // ----- lock overlay -----
+        // Lock overlay
         lockOverlay = LinearLayout(this)
         lockOverlay.orientation = LinearLayout.VERTICAL
         lockOverlay.gravity = Gravity.CENTER
@@ -572,7 +587,7 @@ class MainActivity : Activity() {
     private fun authenticate(req: Int) {
         val km = getSystemService(Context.KEYGUARD_SERVICE) as KeyguardManager
         if (!km.isDeviceSecure) {
-            if (req == REQ_UNLOCK) toast("फ़ोन में PIN/फ़िंगरप्रिंट लगाएँ, वरना VICKY लॉक नहीं होगा")
+            if (req == REQ_UNLOCK) toast("फ़ोन में PIN/फ़िंगरप्रिंट लगाएँ")
             onAuthOk(req)
             return
         }
@@ -588,22 +603,27 @@ class MainActivity : Activity() {
     override fun onActivityResult(requestCode: Int, resultCode: Int, data: Intent?) {
         super.onActivityResult(requestCode, resultCode, data)
         authInProgress = false
-        if (requestCode == REQ_UNLOCK || requestCode == REQ_SETTINGS) {
-            if (resultCode == RESULT_OK) {
-                pausedAt = System.currentTimeMillis()
-                onAuthOk(requestCode)
-            }
+        if (resultCode == RESULT_OK) {
+            pausedAt = System.currentTimeMillis()
+            onAuthOk(requestCode)
         }
     }
 
     private fun onAuthOk(req: Int) {
-        if (req == REQ_UNLOCK) {
-            unlocked = true
-            pausedAt = System.currentTimeMillis()
-            lockOverlay.visibility = View.GONE
-            if (loadKey() == null) showSettings()
-        } else if (req == REQ_SETTINGS) {
-            showSettings()
+        when (req) {
+            REQ_UNLOCK -> {
+                unlocked = true
+                lockOverlay.visibility = View.GONE
+                if (loadKey() == null) showSettings()
+            }
+            REQ_SETTINGS -> showSettings()
+            REQ_EXIT_GUEST -> {
+                isGuestMode = false
+                prefs.edit().putBoolean("guest", false).apply()
+                guestSwitch.isChecked = false
+                updateGuestUi()
+                toast("Owner Mode सक्रिय")
+            }
         }
     }
 
@@ -612,8 +632,12 @@ class MainActivity : Activity() {
     }
 
     private fun showSettings() {
-        modelInput.setText(prefs.getString("model", DEFAULT_MODEL))
+        val savedModel = prefs.getString("model", DEFAULT_MODEL) ?: DEFAULT_MODEL
+        val idx = MODEL_OPTIONS.indexOf(savedModel).coerceAtLeast(0)
+        modelSpinner.setSelection(idx)
         searchSwitch.isChecked = prefs.getBoolean("search", false)
+        continuousSwitch.isChecked = continuousMode
+        guestSwitch.isChecked = isGuestMode
         refreshKeyStatus()
         settingsPanel.visibility = View.VISIBLE
     }
@@ -623,10 +647,35 @@ class MainActivity : Activity() {
             toast("पहले API key सेव करें")
             return
         }
-        var m = modelInput.text.toString().trim()
-        if (m.isEmpty()) m = DEFAULT_MODEL
-        prefs.edit().putString("model", m).putBoolean("search", searchSwitch.isChecked).apply()
+        val selectedModel = MODEL_OPTIONS.getOrElse(modelSpinner.selectedItemPosition) { DEFAULT_MODEL }
+        continuousMode = continuousSwitch.isChecked
+        val newGuest = guestSwitch.isChecked
+
+        // Guest Mode बंद करने पर verification
+        if (isGuestMode && !newGuest) {
+            authenticate(REQ_EXIT_GUEST)
+            settingsPanel.visibility = View.GONE
+            return
+        }
+
+        isGuestMode = newGuest
+        prefs.edit()
+            .putString("model", selectedModel)
+            .putBoolean("search", searchSwitch.isChecked)
+            .putBoolean("continuous", continuousMode)
+            .putBoolean("guest", isGuestMode)
+            .apply()
         settingsPanel.visibility = View.GONE
+        updateGuestUi()
+    }
+
+    private fun updateGuestUi() {
+        if (isGuestMode) {
+            statusPill.text = "GUEST MODE"
+            statusPill.setTextColor(C_AMBER)
+        } else {
+            setState(state)
+        }
     }
 
     private fun refreshKeyStatus() {
@@ -675,30 +724,35 @@ class MainActivity : Activity() {
     private fun setState(s: Int) {
         state = s
         arc.state = s
-        when (s) {
-            ST_LISTEN -> {
-                statusPill.text = "LISTENING"
-                statusPill.setTextColor(C_GREEN)
-                micBtn.text = "STOP LISTENING"
-                wave.level = 0.2f
-            }
-            ST_THINK -> {
-                statusPill.text = "PROCESSING"
-                statusPill.setTextColor(C_AMBER)
-                micBtn.text = "ACTIVATE VOICE"
-                wave.level = 0.3f
-            }
-            ST_SPEAK -> {
-                statusPill.text = "SPEAKING"
-                statusPill.setTextColor(C_CYAN)
-                micBtn.text = "ACTIVATE VOICE"
-                wave.level = 0.7f
-            }
-            else -> {
-                statusPill.text = "ONLINE • STANDBY"
-                statusPill.setTextColor(C_CYAN)
-                micBtn.text = "ACTIVATE VOICE"
-                wave.level = 0.05f
+        if (isGuestMode) {
+            statusPill.text = "GUEST MODE"
+            statusPill.setTextColor(C_AMBER)
+        } else {
+            when (s) {
+                ST_LISTEN -> {
+                    statusPill.text = "LISTENING"
+                    statusPill.setTextColor(C_GREEN)
+                    micBtn.text = "STOP LISTENING"
+                    wave.level = 0.2f
+                }
+                ST_THINK -> {
+                    statusPill.text = "PROCESSING"
+                    statusPill.setTextColor(C_AMBER)
+                    micBtn.text = "ACTIVATE VOICE"
+                    wave.level = 0.3f
+                }
+                ST_SPEAK -> {
+                    statusPill.text = "SPEAKING"
+                    statusPill.setTextColor(C_CYAN)
+                    micBtn.text = "ACTIVATE VOICE"
+                    wave.level = 0.7f
+                }
+                else -> {
+                    statusPill.text = "ONLINE • STANDBY"
+                    statusPill.setTextColor(C_CYAN)
+                    micBtn.text = "ACTIVATE VOICE"
+                    wave.level = 0.05f
+                }
             }
         }
     }
@@ -708,11 +762,6 @@ class MainActivity : Activity() {
         listening = false
         tts?.stop()
         if (sendBusy) setState(ST_THINK) else setState(ST_IDLE)
-    }
-
-    private fun stopSpeaking() {
-        tts?.stop()
-        if (state == ST_SPEAK) setState(ST_IDLE)
     }
 
     // ---------- chat ----------
@@ -763,6 +812,17 @@ class MainActivity : Activity() {
         return t.trim()
     }
 
+    private fun detectMood(text: String) {
+        val lower = text.lowercase()
+        arc.mood = when {
+            lower.contains("angry") || lower.contains("गुस्सा") || lower.contains("नाराज") ||
+            lower.contains("hate") || lower.contains("परेशान") -> 2
+            lower.contains("happy") || lower.contains("खुश") || lower.contains("अच्छा") ||
+            lower.contains("love") || lower.contains("प्यार") || lower.contains("thanks") -> 1
+            else -> 0
+        }
+    }
+
     private fun submit(text: String, fromVoice: Boolean) {
         val q = text.trim()
         if (q.isEmpty() || sendBusy) return
@@ -771,12 +831,22 @@ class MainActivity : Activity() {
             showSettings()
             return
         }
+
+        // Guest Mode exit command
+        if (isGuestMode && (q.contains("main mode", true) || q.contains("owner mode", true) ||
+                    q.contains("guest mode बंद", true) || q.contains("main में आ जाओ", true))) {
+            authenticate(REQ_EXIT_GUEST)
+            return
+        }
+
         stopSpeaking()
+        detectMood(q)
         addBubble(q, true)
-        history.add(Pair(true, if (fromVoice) "[VOICE] " + q else q))
+        history.add(Pair(true, if (fromVoice) "[VOICE] $q" else q))
         val waiting = addBubble("…", false)
         sendBusy = true
         setState(ST_THINK)
+
         Thread {
             var failed = false
             val reply = try {
@@ -792,6 +862,7 @@ class MainActivity : Activity() {
                     history.removeAt(history.size - 1)
                 } else {
                     history.add(Pair(false, reply))
+                    detectMood(shown)
                 }
                 sendBusy = false
                 scroll.post { scroll.fullScroll(View.FOCUS_DOWN) }
@@ -800,7 +871,7 @@ class MainActivity : Activity() {
         }.start()
     }
 
-    // ---------- voice in ----------
+    // ---------- voice ----------
 
     private val recListener = object : RecognitionListener {
         override fun onReadyForSpeech(params: Bundle?) {}
@@ -814,12 +885,11 @@ class MainActivity : Activity() {
             listening = false
             setState(ST_IDLE)
             val msg: String? = when (error) {
-                SpeechRecognizer.ERROR_NO_MATCH, SpeechRecognizer.ERROR_SPEECH_TIMEOUT -> null
-                SpeechRecognizer.ERROR_RECOGNIZER_BUSY -> null
-                SpeechRecognizer.ERROR_CLIENT -> null
+                SpeechRecognizer.ERROR_NO_MATCH, SpeechRecognizer.ERROR_SPEECH_TIMEOUT,
+                SpeechRecognizer.ERROR_RECOGNIZER_BUSY, SpeechRecognizer.ERROR_CLIENT -> null
                 SpeechRecognizer.ERROR_INSUFFICIENT_PERMISSIONS -> "Mic की अनुमति दें"
-                SpeechRecognizer.ERROR_NETWORK, SpeechRecognizer.ERROR_NETWORK_TIMEOUT -> "Voice के लिए internet चाहिए"
-                else -> "Voice error " + error
+                SpeechRecognizer.ERROR_NETWORK, SpeechRecognizer.ERROR_NETWORK_TIMEOUT -> "Internet चाहिए"
+                else -> "Voice error $error"
             }
             if (msg != null) toast(msg)
         }
@@ -849,7 +919,7 @@ class MainActivity : Activity() {
             return
         }
         if (!SpeechRecognizer.isRecognitionAvailable(this)) {
-            toast("इस फ़ोन में speech recognition नहीं मिला")
+            toast("Speech recognition उपलब्ध नहीं")
             return
         }
         stopSpeaking()
@@ -870,16 +940,10 @@ class MainActivity : Activity() {
 
     override fun onRequestPermissionsResult(requestCode: Int, permissions: Array<out String>, grantResults: IntArray) {
         super.onRequestPermissionsResult(requestCode, permissions, grantResults)
-        if (requestCode == REQ_MIC) {
-            if (grantResults.isNotEmpty() && grantResults[0] == PackageManager.PERMISSION_GRANTED) {
-                toggleVoice()
-            } else {
-                toast("Mic की अनुमति चाहिए")
-            }
+        if (requestCode == REQ_MIC && grantResults.isNotEmpty() && grantResults[0] == PackageManager.PERMISSION_GRANTED) {
+            toggleVoice()
         }
     }
-
-    // ---------- voice out ----------
 
     private fun chunkText(text: String): List<String> {
         val out = ArrayList<String>()
@@ -914,7 +978,15 @@ class MainActivity : Activity() {
         engine.setOnUtteranceProgressListener(object : UtteranceProgressListener() {
             override fun onStart(utteranceId: String?) {}
             override fun onDone(utteranceId: String?) {
-                if (utteranceId == "last") runOnUiThread { setState(ST_IDLE) }
+                if (utteranceId == "last") {
+                    runOnUiThread {
+                        setState(ST_IDLE)
+                        // Continuous mode → automatically listen again
+                        if (continuousMode && !isGuestMode) {
+                            toggleVoice()
+                        }
+                    }
+                }
             }
             override fun onError(utteranceId: String?) {
                 runOnUiThread { setState(ST_IDLE) }
@@ -922,13 +994,45 @@ class MainActivity : Activity() {
         })
         setState(ST_SPEAK)
         for (i in chunks.indices) {
-            val id = if (i == chunks.size - 1) "last" else "c" + i
+            val id = if (i == chunks.size - 1) "last" else "c$i"
             val mode = if (i == 0) TextToSpeech.QUEUE_FLUSH else TextToSpeech.QUEUE_ADD
             engine.speak(chunks[i], mode, null, id)
         }
     }
 
     // ---------- Gemini ----------
+
+    private fun todayString(): String {
+        val sdf = SimpleDateFormat("EEEE, d MMMM yyyy", Locale("en", "IN"))
+        return sdf.format(Date())
+    }
+
+    private fun buildSystemPrompt(): String {
+        val dateLine = "Today's real date is ${todayString()}. Always use this date when asked about today."
+        return if (isGuestMode) {
+            """
+            You are VICKY in Guest Mode. You are helping a temporary guest.
+            $dateLine
+            Rules:
+            - Reply in the same language the user is using.
+            - Answer only general questions.
+            - NEVER reveal any personal information, past conversations, opinions, habits or secrets about the owner.
+            - If the guest asks about the owner, past chats, what the owner thinks, or private data, politely refuse in the guest's language saying you are not allowed to share that.
+            - Keep answers short and helpful.
+            - No markdown.
+            """.trimIndent()
+        } else {
+            """
+            You are VICKY, a personal AI voice assistant for one owner. You are confident, relaxed and empathetic.
+            $dateLine
+            Language rule: always reply in the language the user wrote or spoke. Hindi in Devanagari gets Hindi in Devanagari. English gets English. Hinglish gets natural Hinglish.
+            Do not greet unless the user greets first.
+            Reply in plain text only. No markdown, no asterisks, no tables.
+            If the message starts with [VOICE], give a short 2-3 sentence answer first. Full detail only when user says "पूरा बताओ" or "full batao".
+            Never ask for or repeat the user's API key or passwords.
+            """.trimIndent()
+        }
+    }
 
     private fun friendly(e: Exception): String {
         if (e is ApiError) {
@@ -938,9 +1042,10 @@ class MainActivity : Activity() {
                 e.body
             }
             return when (e.code) {
-                429 -> "Error 429: quota/limit पूरी हो गई। थोड़ी देर बाद फिर भेजें।"
-                404 -> "Error 404: मॉडल नहीं मिला। ⚙ Settings में मॉडल का नाम जाँचें।"
-                else -> "Error " + e.code + ": " + m.take(200)
+                429 -> "Error 429: quota/limit पूरी हो गई।"
+                404 -> "Error 404: मॉडल नहीं मिला। Settings में मॉडल बदलें।"
+                503 -> "Error 503: मॉडल अभी व्यस्त है। थोड़ी देर बाद try करें या Settings में दूसरा मॉडल चुनें।"
+                else -> "Error ${e.code}: ${m.take(200)}"
             }
         }
         return e.message ?: e.toString()
@@ -948,52 +1053,44 @@ class MainActivity : Activity() {
 
     private fun askGemini(apiKey: String): String {
         val model = prefs.getString("model", DEFAULT_MODEL) ?: DEFAULT_MODEL
-        val search = prefs.getBoolean("search", false)
+        val search = prefs.getBoolean("search", false) && !isGuestMode
         return try {
             callApi(apiKey, model, search)
         } catch (e: ApiError) {
             if (e.code == 429 && search) {
                 prefs.edit().putBoolean("search", false).apply()
-                runOnUiThread { toast("इस key पर Google Search नहीं चल रहा, बंद कर दिया") }
+                runOnUiThread { toast("Google Search बंद कर दिया") }
                 callApi(apiKey, model, false)
-            } else {
-                throw e
-            }
+            } else throw e
         }
     }
 
     private fun callApi(apiKey: String, model: String, search: Boolean): String {
-        var h: List<Pair<Boolean, String>> = history.takeLast(20)
+        var h: List<Pair<Boolean, String>> = history.takeLast(16)
         if (h.isNotEmpty() && !h[0].first) h = h.drop(1)
 
         val reqSteps = JSONArray()
         for (m in h) {
             val step = JSONObject()
             step.put("type", if (m.first) "user_input" else "model_output")
-            step.put(
-                "content",
-                JSONArray().put(JSONObject().put("type", "text").put("text", m.second))
-            )
+            step.put("content", JSONArray().put(JSONObject().put("type", "text").put("text", m.second)))
             reqSteps.put(step)
         }
 
         val body = JSONObject()
         body.put("model", model)
         body.put("input", reqSteps)
-        body.put("system_instruction", SYSTEM_PROMPT)
+        body.put("system_instruction", buildSystemPrompt())
         if (search) {
             body.put("tools", JSONArray().put(JSONObject().put("type", "google_search")))
         }
-        body.put(
-            "generation_config",
-            JSONObject().put("max_output_tokens", 8192).put("thinking_level", "low")
-        )
+        body.put("generation_config", JSONObject().put("max_output_tokens", 4096).put("thinking_level", "low"))
 
         val conn = URL("https://generativelanguage.googleapis.com/v1beta/interactions")
             .openConnection() as HttpURLConnection
         conn.requestMethod = "POST"
         conn.connectTimeout = 30000
-        conn.readTimeout = 180000
+        conn.readTimeout = 120000
         conn.setRequestProperty("Content-Type", "application/json")
         conn.setRequestProperty("x-goog-api-key", apiKey)
         conn.doOutput = true
@@ -1007,17 +1104,12 @@ class MainActivity : Activity() {
         return parseReply(text)
     }
 
-    /** Robust parsing for Interactions API response */
     private fun parseReply(json: String): String {
         val root = JSONObject(json)
-
-        // 1. Convenience field
         val outputText = root.optString("output_text", "").trim()
         if (outputText.isNotEmpty()) return outputText
 
         val parts = ArrayList<String>()
-
-        // 2. steps → model_output
         val respSteps = root.optJSONArray("steps")
         if (respSteps != null) {
             for (i in 0 until respSteps.length()) {
@@ -1033,8 +1125,6 @@ class MainActivity : Activity() {
                 }
             }
         }
-
-        // 3. outputs array (alternative shape)
         if (parts.isEmpty()) {
             val outputs = root.optJSONArray("outputs")
             if (outputs != null) {
@@ -1047,11 +1137,7 @@ class MainActivity : Activity() {
                 }
             }
         }
-
-        if (parts.isEmpty()) {
-            return "(no reply, status: " + root.optString("status") + ")"
-        }
-        return parts.joinToString("\n\n")
+        return if (parts.isEmpty()) "(no reply)" else parts.joinToString("\n\n")
     }
 
     // ---------- key storage ----------
@@ -1063,10 +1149,7 @@ class MainActivity : Activity() {
         if (existing is SecretKey) return existing
         val gen = KeyGenerator.getInstance(KeyProperties.KEY_ALGORITHM_AES, "AndroidKeyStore")
         gen.init(
-            KeyGenParameterSpec.Builder(
-                KEY_ALIAS,
-                KeyProperties.PURPOSE_ENCRYPT or KeyProperties.PURPOSE_DECRYPT
-            )
+            KeyGenParameterSpec.Builder(KEY_ALIAS, KeyProperties.PURPOSE_ENCRYPT or KeyProperties.PURPOSE_DECRYPT)
                 .setBlockModes(KeyProperties.BLOCK_MODE_GCM)
                 .setEncryptionPaddings(KeyProperties.ENCRYPTION_PADDING_NONE)
                 .setKeySize(256)
