@@ -17,6 +17,20 @@ jobs:
         with:
           distribution: temurin
           java-version: '17'
+      - name: Prepare signing key
+        run: |
+          mkdir -p "$HOME/.android"
+          if [ ! -f signing/vicky.keystore ]; then
+            mkdir -p signing
+            keytool -genkeypair -keystore signing/vicky.keystore -storetype PKCS12 -storepass android -keypass android -alias androiddebugkey -keyalg RSA -keysize 2048 -sigalg SHA256withRSA -validity 36500 -dname "CN=VICKY Debug, O=VICKY, C=IN"
+            git config user.name "vicky-build"
+            git config user.email "vicky-build@users.noreply.github.com"
+            git add signing/vicky.keystore
+            git commit -m "Add signing key [skip ci]"
+            git push
+          fi
+          cp signing/vicky.keystore "$HOME/.android/debug.keystore"
+          keytool -list -v -keystore "$HOME/.android/debug.keystore" -storepass android | grep SHA1 || true
       - uses: gradle/actions/setup-gradle@v4
         with:
           gradle-version: '8.9'
