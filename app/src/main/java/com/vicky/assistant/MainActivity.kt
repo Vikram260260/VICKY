@@ -24,6 +24,7 @@ import android.speech.RecognizerIntent
 import android.speech.SpeechRecognizer
 import android.speech.tts.TextToSpeech
 import android.speech.tts.UtteranceProgressListener
+import android.speech.tts.Voice
 import android.text.InputType
 import android.util.Base64
 import android.view.Gravity
@@ -281,10 +282,38 @@ class MainActivity : Activity() {
         continuousMode = prefs.getBoolean("continuous", false)
         isGuestMode = prefs.getBoolean("guest", false)
         setContentView(buildUi())
-        tts = TextToSpeech(this) { st -> ttsReady = (st == TextToSpeech.SUCCESS) }
+        initTts()
         setState(ST_IDLE)
         updateGuestUi()
         mainLayout.requestFocus()
+    }
+
+    private fun initTts() {
+        tts = TextToSpeech(this) { st ->
+            ttsReady = (st == TextToSpeech.SUCCESS)
+            if (ttsReady) {
+                // Male, calm, controlled voice settings
+                tts?.setPitch(0.85f)          // थोड़ा कम pitch = पुरुष आवाज़
+                tts?.setSpeechRate(0.92f)     // शांत और अनुशासित
+                trySelectMaleVoice()
+            }
+        }
+    }
+
+    private fun trySelectMaleVoice() {
+        val engine = tts ?: return
+        val voices = engine.voices ?: return
+        // Prefer male Hindi or English voice
+        val preferred = voices.firstOrNull {
+            it.locale.language == "hi" && it.name.contains("male", true)
+        } ?: voices.firstOrNull {
+            it.locale.language == "en" && it.name.contains("male", true)
+        } ?: voices.firstOrNull {
+            it.locale.language == "hi"
+        }
+        if (preferred != null) {
+            engine.voice = preferred
+        }
     }
 
     override fun onResume() {
@@ -412,7 +441,7 @@ class MainActivity : Activity() {
             topMargin = dp(8)
         })
 
-        // Reactor (smaller)
+        // Reactor
         topArea = LinearLayout(this)
         topArea.orientation = LinearLayout.VERTICAL
         topArea.gravity = Gravity.CENTER_HORIZONTAL
@@ -534,7 +563,7 @@ class MainActivity : Activity() {
 
         // Switches
         continuousSwitch = Switch(this)
-        continuousSwitch.text = "Continuous Voice (JARVIS mode)"
+        continuousSwitch.text = "Continuous Voice (Always Listen)"
         continuousSwitch.setTextColor(C_TEXT)
         continuousSwitch.isChecked = continuousMode
         sp.addView(continuousSwitch, LinearLayout.LayoutParams(mp, wc).apply { topMargin = dp(18) })
@@ -650,7 +679,6 @@ class MainActivity : Activity() {
         continuousMode = continuousSwitch.isChecked
         val newGuest = guestSwitch.isChecked
 
-        // Guest Mode बंद करने पर verification
         if (isGuestMode && !newGuest) {
             authenticate(REQ_EXIT_GUEST)
             settingsPanel.visibility = View.GONE
@@ -836,7 +864,6 @@ class MainActivity : Activity() {
             return
         }
 
-        // Guest Mode exit command
         if (isGuestMode && (q.contains("main mode", true) || q.contains("owner mode", true) ||
                     q.contains("guest mode बंद", true) || q.contains("main में आ जाओ", true))) {
             authenticate(REQ_EXIT_GUEST)
@@ -979,13 +1006,15 @@ class MainActivity : Activity() {
         }
         val hindi = text.any { it in '\u0900'..'\u097F' }
         engine.setLanguage(if (hindi) Locale("hi", "IN") else Locale("en", "IN"))
+        engine.setPitch(0.85f)
+        engine.setSpeechRate(0.92f)
+
         engine.setOnUtteranceProgressListener(object : UtteranceProgressListener() {
             override fun onStart(utteranceId: String?) {}
             override fun onDone(utteranceId: String?) {
                 if (utteranceId == "last") {
                     runOnUiThread {
                         setState(ST_IDLE)
-                        // Continuous mode → automatically listen again
                         if (continuousMode && !isGuestMode) {
                             toggleVoice()
                         }
@@ -1006,34 +1035,37 @@ class MainActivity : Activity() {
 
     // ---------- Gemini ----------
 
-    private fun todayString(): String {
-        val sdf = SimpleDateFormat("EEEE, d MMMM yyyy", Locale("en", "IN"))
+    private fun nowString(): String {
+        val sdf = SimpleDateFormat("EEEE, d MMMM yyyy, h:mm a", Locale("en", "IN"))
         return sdf.format(Date())
     }
 
     private fun buildSystemPrompt(): String {
-        val dateLine = "Today's real date is ${todayString()}. Always use this date when asked about today."
+        val timeLine = "Current real date and time is: ${nowString()}. You always know the exact current time and date. Never say you don't know the time. Never tell the user to check their phone."
         return if (isGuestMode) {
             """
             You are VICKY in Guest Mode. You are helping a temporary guest.
-            $dateLine
+            $timeLine
             Rules:
             - Reply in the same language the user is using.
             - Answer only general questions.
             - NEVER reveal any personal information, past conversations, opinions, habits or secrets about the owner.
-            - If the guest asks about the owner, past chats, what the owner thinks, or private data, politely refuse in the guest's language saying you are not allowed to share that.
+            - If the guest asks about the owner, past chats, what the owner thinks, or private data, politely refuse in the guest's language.
             - Keep answers short and helpful.
             - No markdown.
             """.trimIndent()
         } else {
             """
-            You are VICKY, a personal AI voice assistant for one owner. You are confident, relaxed and empathetic.
-            $dateLine
+            You are VICKY, a personal AI voice assistant. You are calm, disciplined, precise and confident like a professional system.
+            $timeLine
             Language rule: always reply in the language the user wrote or spoke. Hindi in Devanagari gets Hindi in Devanagari. English gets English. Hinglish gets natural Hinglish.
-            Do not greet unless the user greets first.
-            Reply in plain text only. No markdown, no asterisks, no tables.
-            If the message starts with [VOICE], give a short 2-3 sentence answer first. Full detail only when user says "पूरा बताओ" or "full batao".
-            Never ask for or repeat the user's API key or passwords.
+            Important:
+            - Always answer every question directly. Never refuse, never say "I don't have permission", never say "look at your phone".
+            - For time and date questions, give the exact current time from the system message above.
+            - Do not greet unless the user greets first.
+            - Reply in plain text only. No markdown, no asterisks, no tables.
+            - If the message starts with [VOICE], give a short 2-3 sentence answer first.
+            - Never ask for or repeat the user's API key or passwords.
             """.trimIndent()
         }
     }
@@ -1070,7 +1102,7 @@ class MainActivity : Activity() {
     }
 
     private fun callApi(apiKey: String, model: String, search: Boolean): String {
-        var h: List<Pair<Boolean, String>> = history.takeLast(16)
+        var h: List<Pair<Boolean, String>> = history.takeLast(12)
         if (h.isNotEmpty() && !h[0].first) h = h.drop(1)
 
         val reqSteps = JSONArray()
@@ -1088,13 +1120,15 @@ class MainActivity : Activity() {
         if (search) {
             body.put("tools", JSONArray().put(JSONObject().put("type", "google_search")))
         }
-        body.put("generation_config", JSONObject().put("max_output_tokens", 4096).put("thinking_level", "low"))
+        body.put("generation_config", JSONObject()
+            .put("max_output_tokens", 2048)
+            .put("thinking_level", "low"))
 
         val conn = URL("https://generativelanguage.googleapis.com/v1beta/interactions")
             .openConnection() as HttpURLConnection
         conn.requestMethod = "POST"
-        conn.connectTimeout = 30000
-        conn.readTimeout = 120000
+        conn.connectTimeout = 20000
+        conn.readTimeout = 60000
         conn.setRequestProperty("Content-Type", "application/json")
         conn.setRequestProperty("x-goog-api-key", apiKey)
         conn.doOutput = true
