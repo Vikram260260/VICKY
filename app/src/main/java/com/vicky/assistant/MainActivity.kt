@@ -7,11 +7,14 @@ import android.content.Context
 import android.content.Intent
 import android.content.SharedPreferences
 import android.content.pm.PackageManager
+import android.content.res.Configuration
 import android.graphics.Canvas
 import android.graphics.Color
 import android.graphics.DashPathEffect
 import android.graphics.Paint
+import android.graphics.Path
 import android.graphics.RadialGradient
+import android.graphics.RectF
 import android.graphics.Shader
 import android.graphics.Typeface
 import android.graphics.drawable.GradientDrawable
@@ -26,23 +29,34 @@ import android.speech.tts.TextToSpeech
 import android.speech.tts.UtteranceProgressListener
 import android.speech.tts.Voice
 import android.text.InputType
+import android.text.TextUtils
 import android.util.Base64
 import android.view.Gravity
+import android.view.MotionEvent
 import android.view.View
 import android.view.ViewGroup
 import android.view.inputmethod.InputMethodManager
-import android.widget.*
+import android.widget.EditText
+import android.widget.FrameLayout
+import android.widget.LinearLayout
+import android.widget.ScrollView
+import android.widget.Switch
+import android.widget.TextView
+import android.widget.Toast
 import org.json.JSONArray
 import org.json.JSONObject
 import java.net.HttpURLConnection
 import java.net.URL
 import java.security.KeyStore
 import java.text.SimpleDateFormat
-import java.util.*
+import java.util.Date
+import java.util.Locale
 import javax.crypto.Cipher
 import javax.crypto.KeyGenerator
 import javax.crypto.SecretKey
 import javax.crypto.spec.GCMParameterSpec
+import kotlin.math.abs
+import kotlin.math.cos
 import kotlin.math.sin
 
 private const val DEFAULT_MODEL = "gemini-3.8-flash"
@@ -50,33 +64,16 @@ private const val KEY_ALIAS = "vicky_master_key"
 private const val REQ_UNLOCK = 101
 private const val REQ_SETTINGS = 102
 private const val REQ_MIC = 103
-private const val REQ_EXIT_GUEST = 104
+private const val REQ_HOST = 104
 private const val ST_IDLE = 0
 private const val ST_LISTEN = 1
 private const val ST_THINK = 2
 private const val ST_SPEAK = 3
+private const val PANEL_NONE = 0
+private const val PANEL_SETTINGS = 1
+private const val PANEL_HISTORY = 2
 
-private val C_BG = Color.parseColor("#020813")
-private val C_PANEL = Color.parseColor("#B806142A")
-private val C_BORDER = Color.parseColor("#4700F0FF")
-private val C_CYAN = Color.parseColor("#00F0FF")
-private val C_CYAN_DIM = Color.parseColor("#9900F0FF")
-private val C_TEXT = Color.parseColor("#E0F7FF")
-private val C_USER_BG = Color.parseColor("#4038BDF8")
-private val C_USER_BORDER = Color.parseColor("#6638BDF8")
-private val C_AI_BG = Color.parseColor("#99083344")
-private val C_AI_BORDER = Color.parseColor("#4D22D3EE")
-private val C_GREEN = Color.parseColor("#00E59B")
-private val C_AMBER = Color.parseColor("#FF9900")
-private val C_RED = Color.parseColor("#FB7185")
-private val ORB_C1 = Color.parseColor("#7CEEFF")
-private val ORB_C2 = Color.parseColor("#00B8FF")
-private val ORB_G1 = Color.parseColor("#6EFFD8")
-private val ORB_G2 = Color.parseColor("#00E59B")
-private val ORB_A1 = Color.parseColor("#FFD27D")
-private val ORB_A2 = Color.parseColor("#FF9900")
-
-private val MODEL_OPTIONS = arrayOf(
+private val MODEL_OPTIONS = listOf(
     "gemini-3.8-flash",
     "gemini-3.5-flash-lite",
     "gemini-3.1-flash-lite",
@@ -84,150 +81,373 @@ private val MODEL_OPTIONS = arrayOf(
     "gemini-4-neon"
 )
 
+private val HIST_W = setOf("history", "हिस्ट्री", "इतिहास", "itihas")
+private val DEL_W = setOf(
+    "delete", "clear", "remove", "erase", "wipe",
+    "मिटा", "मिटाओ", "मिटाइए", "मिटाइये", "हटा", "हटाओ", "डिलीट", "साफ", "क्लियर",
+    "mita", "mitao", "hata", "hatao", "saaf", "saf"
+)
+private val THEME_W = setOf("theme", "थीम", "colour", "color", "कलर", "रंग", "rang")
+private val COLOR_W = listOf(
+    setOf("blue", "cyan", "नीला", "नीली", "नीले", "neela"),
+    setOf("green", "हरा", "हरी", "हरे", "ग्रीन", "hara"),
+    setOf("purple", "violet", "बैंगनी", "पर्पल", "baingani"),
+    setOf("orange", "नारंगी", "ऑरेंज", "narangi"),
+    setOf("red", "लाल", "रेड", "laal", "lal")
+)
+private val NEVER_W = setOf("never", "off", "disable", "बंद", "band", "कभी", "kabhi")
+private val NOW_W = setOf("instant", "instantly", "immediate", "immediately", "तुरंत", "तुरन्त", "turant", "फौरन", "fauran")
+private val NUM_WORDS = mapOf(
+    "one" to 1, "two" to 2, "three" to 3, "four" to 4, "five" to 5, "six" to 6, "seven" to 7,
+    "eight" to 8, "nine" to 9, "ten" to 10, "fifteen" to 15, "twenty" to 20, "thirty" to 30,
+    "एक" to 1, "दो" to 2, "तीन" to 3, "चार" to 4, "पाँच" to 5, "पांच" to 5, "छह" to 6, "छः" to 6,
+    "सात" to 7, "आठ" to 8, "नौ" to 9, "दस" to 10, "पंद्रह" to 15, "पन्द्रह" to 15, "बीस" to 20, "तीस" to 30,
+    "ek" to 1, "do" to 2, "teen" to 3, "char" to 4, "paanch" to 5, "panch" to 5, "saat" to 7,
+    "aath" to 8, "nau" to 9, "das" to 10, "pandrah" to 15, "bees" to 20, "tees" to 30
+)
+
+private val OWNER_PROMPT = """
+You are VICKY, a personal AI voice assistant for one owner. You are calm, disciplined, precise and confident like a professional system.
+Language rule: always reply in the language the user wrote or spoke. Hindi in Devanagari gets Hindi in Devanagari. English gets English. Hinglish (Hindi in Roman letters, or mixed) gets natural Hinglish. Never switch language on your own.
+Do not greet or introduce yourself unless the user greets you first.
+Reply in plain text only. No markdown, no asterisks, no hash signs, no tables, because replies are shown in a simple text view and read aloud.
+Never mention the current date or time unless the user asks for it. When the user asks, use the date and time from the context line.
+If the user's message starts with [VOICE], first give a short answer of 2-3 sentences. Give the full detailed answer only when the user says "पूरा बताओ" or "full batao". Never mention the [VOICE] tag.
+Use Google Search, when it is available, for fresh facts such as news, prices, scores or weather, and mention the source briefly.
+You cannot change app settings yourself; the app handles settings commands.
+Never ask for or repeat the user's API key or passwords.
+""".trimIndent()
+
+private val GUEST_PROMPT = """
+You are VICKY in Guest Mode, helping a temporary guest of the phone's owner.
+Reply in the language the guest uses. Hindi in Devanagari gets Hindi, English gets English, Hinglish gets Hinglish.
+Answer only general questions. Keep answers short and helpful. Plain text only, no markdown.
+Never reveal any personal information, past conversations, opinions, habits or secrets about the owner. If the guest asks about the owner, past chats or private data, politely refuse in the guest's language.
+Never mention the current date or time unless the guest asks for it.
+If the message starts with [VOICE], give a short 2-3 sentence answer and never mention the tag.
+""".trimIndent()
+
+private fun nowContext(): String {
+    val f = SimpleDateFormat("EEEE, d MMMM yyyy, h:mm a", Locale.ENGLISH)
+    return "Context (do not mention unless the user asks): the current local date and time is " + f.format(Date()) + "."
+}
+
+private fun lerpColor(a: Int, b: Int, f: Float): Int {
+    val r = Color.red(a) + ((Color.red(b) - Color.red(a)) * f).toInt()
+    val g = Color.green(a) + ((Color.green(b) - Color.green(a)) * f).toInt()
+    val bl = Color.blue(a) + ((Color.blue(b) - Color.blue(a)) * f).toInt()
+    return Color.rgb(r, g, bl)
+}
+
+private fun lighten(c: Int): Int = lerpColor(c, Color.WHITE, 0.55f)
+
+private class HistEntry(val ts: Long, val q: String, val a: String)
+
 private class ApiError(val code: Int, val body: String) : Exception(body)
+
+private object Pal {
+    var dark = true
+    var accent = 0
+    var bg = 0
+    var panel = 0
+    var card = 0
+    var field = 0
+    var border = 0
+    var text = 0
+    var dim = 0
+    var onAccent = 0
+    var userBg = 0
+    var userBorder = 0
+    var aiBg = 0
+    var aiBorder = 0
+    val gold = Color.parseColor("#F5C451")
+    val green = Color.parseColor("#00E59B")
+    val amber = Color.parseColor("#FFAA00")
+    val red = Color.parseColor("#FB7185")
+    val accents = intArrayOf(
+        Color.parseColor("#00D2FF"),
+        Color.parseColor("#00E59B"),
+        Color.parseColor("#B388FF"),
+        Color.parseColor("#FF9800"),
+        Color.parseColor("#FF5252")
+    )
+    val accentNames = listOf("BLUE", "GREEN", "PURPLE", "ORANGE", "RED")
+
+    fun alpha(c: Int, a: Int): Int = Color.argb(a, Color.red(c), Color.green(c), Color.blue(c))
+
+    fun setup(accentIdx: Int, isDark: Boolean) {
+        dark = isDark
+        val base = accents[accentIdx.coerceIn(0, accents.size - 1)]
+        accent = if (isDark) base else lerpColor(base, Color.BLACK, 0.3f)
+        bg = Color.parseColor(if (isDark) "#020813" else "#EEF4FA")
+        panel = if (isDark) Color.argb(184, 6, 20, 42) else Color.argb(235, 255, 255, 255)
+        card = Color.parseColor(if (isDark) "#0A1D38" else "#FFFFFF")
+        field = if (isDark) Color.argb(204, 2, 8, 19) else Color.parseColor("#FFFFFF")
+        border = alpha(accent, 90)
+        text = Color.parseColor(if (isDark) "#E0F7FF" else "#0B1B2E")
+        dim = if (isDark) alpha(accent, 175) else Color.parseColor("#55697F")
+        onAccent = Color.parseColor(if (isDark) "#020813" else "#FFFFFF")
+        userBg = alpha(accent, 60)
+        userBorder = alpha(accent, 120)
+        aiBg = if (isDark) Color.argb(153, 8, 51, 68) else Color.parseColor("#FFFFFF")
+        aiBorder = alpha(accent, 80)
+    }
+}
 
 private class ArcView(ctx: Context) : View(ctx) {
     var state = ST_IDLE
     var mood = 0
-    private var s = 1f
-    private var dOuterA: DashPathEffect? = null
-    private var dOuterB: DashPathEffect? = null
-    private var dMidA: DashPathEffect? = null
-    private var dMidB: DashPathEffect? = null
-    private var dInner: DashPathEffect? = null
-    private val ring = Paint(Paint.ANTI_ALIAS_FLAG).apply { style = Paint.Style.STROKE }
-    private val orb = Paint(Paint.ANTI_ALIAS_FLAG)
-    private val txt = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-        color = C_BG
-        typeface = Typeface.create(Typeface.MONOSPACE, Typeface.BOLD)
-        textAlign = Paint.Align.CENTER
+    var level = 0.05f
+    private var smooth = 0.05f
+    private var cur = Pal.accent
+    private val line = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        style = Paint.Style.STROKE
+        strokeCap = Paint.Cap.ROUND
+    }
+    private val fill = Paint(Paint.ANTI_ALIAS_FLAG)
+    private val txt = Paint(Paint.ANTI_ALIAS_FLAG)
+    private val tfMed = Typeface.create("sans-serif-medium", Typeface.NORMAL)
+    private val tfBold = Typeface.create("sans-serif-medium", Typeface.BOLD)
+    private val tfMono = Typeface.create(Typeface.MONOSPACE, Typeface.BOLD)
+    private val path = Path()
+    private val rect = RectF()
+    private val nodeLon = floatArrayOf(0f, 28f, 55f, 83f, 110f, 140f, 165f, 195f, 225f, 250f, 280f, 310f, 335f, 355f)
+    private val nodeLat = floatArrayOf(10f, -35f, 40f, -10f, 55f, -50f, 15f, 35f, -25f, 5f, -55f, 45f, -15f, 60f)
+    private val px = FloatArray(14)
+    private val py = FloatArray(14)
+    private val pz = FloatArray(14)
+
+    private fun arcAt(canvas: Canvas, cx: Float, cy: Float, r: Float, start: Float, sweep: Float) {
+        rect.set(cx - r, cy - r, cx + r, cy + r)
+        canvas.drawArc(rect, start, sweep, false, line)
     }
 
-    override fun onSizeChanged(w: Int, h: Int, oldw: Int, oldh: Int) {
-        super.onSizeChanged(w, h, oldw, oldh)
-        s = minOf(w, h) / 300f
-        dOuterA = DashPathEffect(floatArrayOf(4f * s, 6f * s), 0f)
-        dOuterB = DashPathEffect(floatArrayOf(45f * s, 20f * s, 12f * s, 20f * s), 0f)
-        dMidA = DashPathEffect(floatArrayOf(70f * s, 35f * s, 15f * s, 35f * s), 0f)
-        dMidB = DashPathEffect(floatArrayOf(2f * s, 8f * s), 0f)
-        dInner = DashPathEffect(floatArrayOf(30f * s, 25f * s), 0f)
+    private fun dotAt(canvas: Canvas, cx: Float, cy: Float, r: Float, deg: Float, dr: Float) {
+        val a = Math.toRadians(deg.toDouble())
+        canvas.drawCircle(cx + r * cos(a).toFloat(), cy + r * sin(a).toFloat(), dr, fill)
     }
 
-    private fun ringAt(canvas: Canvas, cx: Float, cy: Float, r: Float, width: Float, color: Int, fx: DashPathEffect?) {
-        ring.strokeWidth = width * s
-        ring.color = color
-        ring.pathEffect = fx
-        canvas.drawCircle(cx, cy, r * s, ring)
+    private fun tickAt(canvas: Canvas, cx: Float, cy: Float, r: Float, deg: Float, len: Float) {
+        val a = Math.toRadians(deg.toDouble())
+        val ca = cos(a).toFloat()
+        val sa = sin(a).toFloat()
+        canvas.drawLine(cx + (r - len) * ca, cy + (r - len) * sa, cx + (r + len) * ca, cy + (r + len) * sa, line)
+    }
+
+    private fun ringText(canvas: Canvas, cx: Float, cy: Float, r: Float, top: Boolean, s: String, size: Float) {
+        val sweepDeg = 62f
+        path.reset()
+        rect.set(cx - r, cy - r, cx + r, cy + r)
+        if (top) path.addArc(rect, 270f - sweepDeg / 2f, sweepDeg) else path.addArc(rect, 90f + sweepDeg / 2f, -sweepDeg)
+        val arcLen = (Math.PI * r * sweepDeg / 180.0).toFloat()
+        txt.textSize = size
+        var w = txt.measureText(s)
+        if (w > arcLen * 0.92f) {
+            txt.textSize = size * arcLen * 0.92f / w
+            w = txt.measureText(s)
+        }
+        canvas.drawTextOnPath(s, path, maxOf(0f, (arcLen - w) / 2f), txt.textSize * 0.35f, txt)
     }
 
     override fun onDraw(canvas: Canvas) {
         super.onDraw(canvas)
-        val cx = width / 2f
-        val cy = height / 2f
-        val now = SystemClock.uptimeMillis()
+        val w = width.toFloat()
+        val h = height.toFloat()
+        val cx = w / 2f
+        val cy = h / 2f
+        val rr = minOf(w, h) / 2f
+        val t = (SystemClock.uptimeMillis() % 1000000L) / 1000f
 
-        val a1 = (now % 28000L) / 28000f * 360f
-        val a2 = 360f - (now % 18000L) / 18000f * 360f
-        val fast = if (state == ST_THINK) 2500L else 9000L
-        val a3 = (now % fast) / fast.toFloat() * 360f
-
-        canvas.save()
-        canvas.rotate(a1, cx, cy)
-        ringAt(canvas, cx, cy, 138f, 1f, Color.argb(56, 0, 240, 255), dOuterA)
-        ringAt(canvas, cx, cy, 130f, 2f, Color.argb(115, 0, 240, 255), dOuterB)
-        canvas.restore()
-
-        canvas.save()
-        canvas.rotate(a2, cx, cy)
-        ringAt(canvas, cx, cy, 108f, 3f, Color.argb(140, 56, 189, 248), dMidA)
-        ringAt(canvas, cx, cy, 98f, 1f, Color.argb(64, 0, 240, 255), dMidB)
-        canvas.restore()
-
-        canvas.save()
-        canvas.rotate(a3, cx, cy)
-        ringAt(canvas, cx, cy, 76f, 2.5f, Color.argb(178, 125, 211, 252), dInner)
-        canvas.restore()
-
-        ring.pathEffect = null
-        ring.color = C_CYAN
-        ring.strokeWidth = 2f * s
-        canvas.drawLine(cx, cy - 144f * s, cx, cy - 128f * s, ring)
-        canvas.drawLine(cx, cy + 128f * s, cx, cy + 144f * s, ring)
-        canvas.drawLine(cx - 144f * s, cy, cx - 128f * s, cy, ring)
-        canvas.drawLine(cx + 128f * s, cy, cx + 144f * s, cy, ring)
-
-        val period = when (state) {
-            ST_SPEAK -> 650.0
-            ST_LISTEN -> 1100.0
-            else -> 3500.0
+        val target = when {
+            state == ST_LISTEN -> Pal.green
+            state == ST_THINK -> Pal.amber
+            mood == 1 -> Pal.green
+            mood == 2 -> Pal.red
+            mood == 3 -> Pal.gold
+            else -> Pal.accent
         }
-        val amp = if (state == ST_SPEAK || state == ST_LISTEN) 0.12 else 0.05
-        val pulse = (1.0 + amp * sin((now % 100000L).toDouble() / period * 6.2831853)).toFloat()
-        val r = 56f * s * pulse
+        cur = lerpColor(cur, target, 0.08f)
+        val c = cur
+        val hi = if (Pal.dark) lighten(c) else lerpColor(c, Color.BLACK, 0.2f)
+        val base = rr * 0.0065f
 
-        val c1: Int
-        val c2: Int
-        val glow: Int
-        when {
-            state == ST_LISTEN -> { c1 = ORB_G1; c2 = ORB_G2; glow = C_GREEN }
-            state == ST_THINK -> { c1 = ORB_A1; c2 = ORB_A2; glow = C_AMBER }
-            mood == 2 -> { c1 = Color.parseColor("#FF8A80"); c2 = C_RED; glow = C_RED }
-            mood == 1 -> { c1 = ORB_G1; c2 = C_GREEN; glow = C_GREEN }
-            else -> { c1 = ORB_C1; c2 = ORB_C2; glow = C_CYAN }
+        val tgt = when (state) {
+            ST_LISTEN -> level
+            ST_SPEAK -> 0.4f + 0.3f * abs(sin(t * 7f))
+            ST_THINK -> 0.15f
+            else -> 0.05f
+        }
+        smooth += (tgt - smooth) * 0.2f
+
+        // background glow
+        fill.shader = RadialGradient(
+            cx, cy, rr,
+            intArrayOf(Pal.alpha(c, 50), Pal.alpha(c, 0)),
+            floatArrayOf(0.45f, 1f), Shader.TileMode.CLAMP
+        )
+        canvas.drawCircle(cx, cy, rr, fill)
+        fill.shader = null
+
+        // outer rings
+        line.pathEffect = null
+        line.strokeWidth = base * 1.6f
+        line.color = Pal.alpha(c, 120)
+        canvas.drawCircle(cx, cy, rr * 0.985f, line)
+        line.strokeWidth = base
+        line.color = Pal.alpha(c, 70)
+        canvas.drawCircle(cx, cy, rr * 0.92f, line)
+
+        // blue arcs with end nodes
+        line.strokeWidth = base * 2f
+        line.color = Pal.alpha(c, 210)
+        arcAt(canvas, cx, cy, rr * 0.86f, 125f, 110f)
+        arcAt(canvas, cx, cy, rr * 0.86f, 305f, 110f)
+        line.strokeWidth = base
+        line.color = Pal.alpha(c, 130)
+        arcAt(canvas, cx, cy, rr * 0.80f, 150f, 60f)
+        arcAt(canvas, cx, cy, rr * 0.80f, 330f, 60f)
+        fill.color = c
+        for (d in floatArrayOf(125f, 235f, 305f, 55f)) {
+            dotAt(canvas, cx, cy, rr * 0.86f, d, rr * 0.03f)
         }
 
-        orb.shader = RadialGradient(
-            cx, cy, r * 2.2f,
-            intArrayOf((glow and 0x00FFFFFF) or 0x55000000, Color.TRANSPARENT),
-            floatArrayOf(0.3f, 1f), Shader.TileMode.CLAMP
-        )
-        canvas.drawCircle(cx, cy, r * 2.2f, orb)
-        orb.shader = RadialGradient(
-            cx, cy, r,
-            intArrayOf(Color.WHITE, c1, c2, Color.TRANSPARENT),
-            floatArrayOf(0f, 0.28f, 0.6f, 0.95f), Shader.TileMode.CLAMP
-        )
-        canvas.drawCircle(cx, cy, r, orb)
+        // curved text on rings
+        txt.typeface = tfMed
+        txt.letterSpacing = 0.14f
+        txt.textAlign = Paint.Align.LEFT
+        txt.color = if (Pal.dark) hi else c
+        txt.setShadowLayer(0f, 0f, 0f, 0)
+        ringText(canvas, cx, cy, rr * 0.86f, true, "PERSONAL ASSISTANT", rr * 0.075f)
+        ringText(canvas, cx, cy, rr * 0.86f, false, "PERSONAL ASSISTANT", rr * 0.075f)
 
-        txt.textSize = 15f * s
-        canvas.drawText("VICKY", cx, cy - 2f * s, txt)
-        txt.textSize = 9f * s
+        // dotted ring around the sphere
+        line.strokeWidth = base
+        line.color = Pal.alpha(c, 110)
+        line.pathEffect = DashPathEffect(floatArrayOf(base * 2f, base * 5f), t * base * 6f)
+        canvas.drawCircle(cx, cy, rr * 0.60f, line)
+        line.pathEffect = null
+
+        // side waveforms
+        line.strokeWidth = base
+        val x0 = rr * 0.48f
+        val x1 = rr * 0.93f
+        for (k in 0 until 6) {
+            line.color = Pal.alpha(c, 190 - k * 20)
+            for (side in 0 until 2) {
+                val sg = if (side == 0) -1f else 1f
+                path.reset()
+                for (i in 0..48) {
+                    val u = i / 48f
+                    val x = cx + sg * (x0 + (x1 - x0) * u)
+                    val env = sin(Math.PI * u).toFloat()
+                    val amp = rr * (0.03f + 0.30f * smooth) * env * (1f - k * 0.1f)
+                    val y = cy + amp * sin(u * (7.0 + k * 1.3) + t * (3.0 + k * 0.6) + k).toFloat()
+                    if (i == 0) path.moveTo(x, y) else path.lineTo(x, y)
+                }
+                canvas.drawPath(path, line)
+            }
+        }
+
+        // gold arcs
+        val gs = t * (if (state == ST_THINK) 70f else 10f)
+        line.strokeWidth = base * 2.2f
+        line.color = Pal.alpha(Pal.gold, 230)
+        arcAt(canvas, cx, cy, rr * 0.70f, 195f + gs, 75f)
+        arcAt(canvas, cx, cy, rr * 0.70f, 15f + gs, 75f)
+        fill.color = Pal.gold
+        dotAt(canvas, cx, cy, rr * 0.70f, 195f + gs, rr * 0.03f)
+        dotAt(canvas, cx, cy, rr * 0.70f, 15f + gs, rr * 0.03f)
+        line.strokeWidth = base * 1.6f
+        tickAt(canvas, cx, cy, rr * 0.70f, 270f + gs, rr * 0.025f)
+        tickAt(canvas, cx, cy, rr * 0.70f, 90f + gs, rr * 0.025f)
+
+        // sphere
+        val rs = rr * 0.47f * (1f + 0.015f * sin(t * 2.2f) + 0.05f * smooth)
+        fill.shader = RadialGradient(
+            cx - rs * 0.3f, cy - rs * 0.3f, rs * 1.5f,
+            intArrayOf(Pal.alpha(hi, 110), Pal.alpha(c, 45), Pal.alpha(c, 12)),
+            floatArrayOf(0f, 0.55f, 1f), Shader.TileMode.CLAMP
+        )
+        canvas.drawCircle(cx, cy, rs, fill)
+        fill.shader = null
+        line.strokeWidth = base * 2f
+        line.color = Pal.alpha(c, 170)
+        canvas.drawCircle(cx, cy, rs, line)
+
+        val spin = t * (if (state == ST_THINK) 60f else 22f)
+        line.strokeWidth = base * 0.8f
+        line.color = Pal.alpha(c, 80)
+        for (k in 0 until 8) {
+            val ph = Math.toRadians((spin + k * 22.5f).toDouble())
+            val rx = (rs * abs(cos(ph))).toFloat()
+            rect.set(cx - rx, cy - rs, cx + rx, cy + rs)
+            canvas.drawOval(rect, line)
+        }
+        for (lat in intArrayOf(-60, -30, 0, 30, 60)) {
+            val la = Math.toRadians(lat.toDouble())
+            val yy = cy + rs * sin(la).toFloat()
+            val rx = rs * cos(la).toFloat()
+            val ry = rx * 0.22f
+            rect.set(cx - rx, yy - ry, cx + rx, yy + ry)
+            canvas.drawOval(rect, line)
+        }
+
+        val rot = Math.toRadians((spin * 1.3f).toDouble())
+        for (i in nodeLon.indices) {
+            val lo = Math.toRadians(nodeLon[i].toDouble()) + rot
+            val la = Math.toRadians(nodeLat[i].toDouble())
+            px[i] = cx + rs * (cos(la) * sin(lo)).toFloat()
+            py[i] = cy + rs * sin(la).toFloat()
+            pz[i] = (cos(la) * cos(lo)).toFloat()
+        }
+        line.strokeWidth = base * 0.9f
+        line.color = Pal.alpha(hi, 110)
+        for (i in nodeLon.indices) {
+            val j = (i + 3) % nodeLon.size
+            if (pz[i] > 0f && pz[j] > 0f) {
+                canvas.drawLine(px[i], py[i], px[j], py[j], line)
+            }
+        }
+        for (i in nodeLon.indices) {
+            fill.color = Pal.alpha(hi, if (pz[i] > 0f) 255 else 90)
+            canvas.drawCircle(px[i], py[i], rr * (0.011f + 0.012f * maxOf(0f, pz[i])), fill)
+        }
+
+        // orbits
+        for (o in 0 until 2) {
+            canvas.save()
+            canvas.rotate((if (o == 0) 28f else -28f) + t * (if (o == 0) 5f else -4f), cx, cy)
+            rect.set(cx - rr * 0.66f, cy - rr * 0.28f, cx + rr * 0.66f, cy + rr * 0.28f)
+            line.strokeWidth = base * 1.2f
+            line.color = Pal.alpha(hi, 150)
+            canvas.drawOval(rect, line)
+            val a = (t * (if (o == 0) 0.9f else -0.7f) + o * 2.1f).toDouble()
+            fill.color = hi
+            canvas.drawCircle(cx + rr * 0.66f * cos(a).toFloat(), cy + rr * 0.28f * sin(a).toFloat(), rr * 0.022f, fill)
+            canvas.restore()
+        }
+
+        // centre text
+        txt.typeface = tfBold
+        txt.letterSpacing = 0.12f
+        txt.textAlign = Paint.Align.CENTER
+        txt.textSize = rr * 0.20f
+        txt.color = if (Pal.dark) Color.WHITE else c
+        txt.setShadowLayer(rr * 0.09f, 0f, 0f, c)
+        canvas.drawText("VICKY", cx, cy + rr * 0.07f, txt)
+        txt.setShadowLayer(0f, 0f, 0f, 0)
+        txt.typeface = tfMono
+        txt.letterSpacing = 0.1f
+        txt.textSize = rr * 0.055f
+        txt.color = Pal.alpha(hi, 220)
         val lab = when (state) {
             ST_LISTEN -> "LISTENING"
             ST_THINK -> "THINKING"
             ST_SPEAK -> "SPEAKING"
-            else -> "TAP MIC"
+            else -> "TAP TO SPEAK"
         }
-        canvas.drawText(lab, cx, cy + 14f * s, txt)
+        canvas.drawText(lab, cx, cy + rr * 0.20f, txt)
 
-        postInvalidateOnAnimation()
-    }
-}
-
-private class WaveView(ctx: Context) : View(ctx) {
-    var level = 0.05f
-    private var smooth = 0.05f
-    private val p = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-        color = C_CYAN
-        style = Paint.Style.STROKE
-        strokeCap = Paint.Cap.ROUND
-    }
-
-    override fun onDraw(canvas: Canvas) {
-        super.onDraw(canvas)
-        smooth += (level - smooth) * 0.15f
-        val n = 36
-        val w = width.toFloat()
-        val h = height.toFloat()
-        val gap = w / n
-        val tt = (SystemClock.uptimeMillis() % 100000L) / 1000.0
-        p.strokeWidth = gap * 0.45f
-        for (i in 0 until n) {
-            val wave = 0.5 + 0.5 * sin(tt * 7.0 + i * 0.55) * sin(tt * 3.1 + i * 0.21)
-            val bh = (h * 0.8f * (0.08f + smooth * wave.toFloat())).coerceAtMost(h * 0.9f)
-            val x = gap * i + gap / 2f
-            canvas.drawLine(x, h / 2f - bh / 2f, x, h / 2f + bh / 2f, p)
-        }
         postInvalidateOnAnimation()
     }
 }
@@ -238,96 +458,87 @@ class MainActivity : Activity() {
     private lateinit var mainLayout: LinearLayout
     private lateinit var topArea: LinearLayout
     private lateinit var arc: ArcView
-    private lateinit var wave: WaveView
     private lateinit var statusPill: TextView
-    private lateinit var micBtn: Button
+    private lateinit var micBtn: TextView
     private lateinit var langBtn: TextView
+    private lateinit var gearBtn: TextView
+    private lateinit var guestBadge: TextView
+    private lateinit var hostBtn: TextView
     private lateinit var chatBox: LinearLayout
     private lateinit var scroll: ScrollView
     private lateinit var input: EditText
-    private lateinit var settingsPanel: ScrollView
+    private lateinit var settingsScroll: ScrollView
+    private lateinit var settingsBox: LinearLayout
+    private lateinit var historyPanel: LinearLayout
+    private lateinit var histBox: LinearLayout
     private lateinit var lockOverlay: LinearLayout
-    private lateinit var keyInput: EditText
-    private lateinit var keyStatus: TextView
-    private lateinit var modelSpinner: Spinner
-    private lateinit var searchSwitch: Switch
-    private lateinit var continuousSwitch: Switch
-    private lateinit var guestSwitch: Switch
+    private var customModelField: EditText? = null
 
     private var recognizer: SpeechRecognizer? = null
     private var tts: TextToSpeech? = null
     private var ttsReady = false
     private var state = ST_IDLE
+    private var mood = 0
     private var listening = false
     private var sendBusy = false
     private var unlocked = false
     private var authInProgress = false
+    private var skipNextLock = false
+    private var resumed = false
     private var pausedAt = 0L
+    private var lockMs = 60000L
+    private var guest = false
+    private var panel = PANEL_NONE
     private var langTag = "hi-IN"
-    private var isGuestMode = false
-    private var continuousMode = false
+    private var idleTimeouts = 0
 
-    private val ownerHistory = ArrayList<Pair<Boolean, String>>()
-    private val guestHistory = ArrayList<Pair<Boolean, String>>()
+    private val history = ArrayList<Pair<Boolean, String>>()
+    private val shown = ArrayList<Pair<Boolean, String>>()
+    private val hist = ArrayList<HistEntry>()
 
-    private val history: ArrayList<Pair<Boolean, String>>
-        get() = if (isGuestMode) guestHistory else ownerHistory
+    // ================= lifecycle =================
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
-        window.statusBarColor = C_BG
-        window.navigationBarColor = C_BG
         prefs = getSharedPreferences("vicky_prefs", MODE_PRIVATE)
         langTag = prefs.getString("lang", "hi-IN") ?: "hi-IN"
-        continuousMode = prefs.getBoolean("continuous", false)
-        isGuestMode = prefs.getBoolean("guest", false)
+        lockMs = prefs.getLong("lock_ms", 60000L)
+        guest = prefs.getBoolean("guest", false)
+        loadHist()
+        applyTheme()
         setContentView(buildUi())
-        initTts()
+        tts = TextToSpeech(this) { st -> ttsReady = (st == TextToSpeech.SUCCESS) }
+        applyMode()
         setState(ST_IDLE)
-        updateGuestUi()
+        refreshLockUi()
         mainLayout.requestFocus()
-    }
-
-    private fun initTts() {
-        tts = TextToSpeech(this) { st ->
-            ttsReady = (st == TextToSpeech.SUCCESS)
-            if (ttsReady) {
-                // Male, calm, controlled voice settings
-                tts?.setPitch(0.85f)          // थोड़ा कम pitch = पुरुष आवाज़
-                tts?.setSpeechRate(0.92f)     // शांत और अनुशासित
-                trySelectMaleVoice()
-            }
-        }
-    }
-
-    private fun trySelectMaleVoice() {
-        val engine = tts ?: return
-        val voices = engine.voices ?: return
-        // Prefer male Hindi or English voice
-        val preferred = voices.firstOrNull {
-            it.locale.language == "hi" && it.name.contains("male", true)
-        } ?: voices.firstOrNull {
-            it.locale.language == "en" && it.name.contains("male", true)
-        } ?: voices.firstOrNull {
-            it.locale.language == "hi"
-        }
-        if (preferred != null) {
-            engine.voice = preferred
-        }
     }
 
     override fun onResume() {
         super.onResume()
+        resumed = true
         if (authInProgress) return
-        if (!unlocked || System.currentTimeMillis() - pausedAt > 60000L) {
+        if (skipNextLock) {
+            skipNextLock = false
+            return
+        }
+        if (guest || lockMs < 0L) {
+            unlocked = true
+            refreshLockUi()
+            if (!guest && loadKey() == null && panel == PANEL_NONE) showPanel(PANEL_SETTINGS)
+            return
+        }
+        if (!unlocked || System.currentTimeMillis() - pausedAt > lockMs) {
             unlocked = false
-            lockOverlay.visibility = View.VISIBLE
+            showPanel(PANEL_NONE)
+            refreshLockUi()
             authenticate(REQ_UNLOCK)
         }
     }
 
     override fun onPause() {
         super.onPause()
+        resumed = false
         pausedAt = System.currentTimeMillis()
         stopEverything()
     }
@@ -341,12 +552,64 @@ class MainActivity : Activity() {
 
     @Suppress("DEPRECATION")
     override fun onBackPressed() {
-        if (settingsPanel.visibility == View.VISIBLE) closeSettings() else super.onBackPressed()
+        when {
+            panel == PANEL_HISTORY -> showPanel(PANEL_SETTINGS)
+            panel == PANEL_SETTINGS && loadKey() != null -> closeSettings()
+            else -> super.onBackPressed()
+        }
     }
 
-    // ---------- UI helpers ----------
+    override fun onConfigurationChanged(newConfig: Configuration) {
+        super.onConfigurationChanged(newConfig)
+        if (prefs.getInt("mode", 0) == 2) rebuild()
+    }
+
+    // ================= theme =================
+
+    private fun systemDark(): Boolean =
+        (resources.configuration.uiMode and Configuration.UI_MODE_NIGHT_MASK) == Configuration.UI_MODE_NIGHT_YES
+
+    private fun isDark(): Boolean = when (prefs.getInt("mode", 0)) {
+        0 -> true
+        1 -> false
+        else -> systemDark()
+    }
+
+    @Suppress("DEPRECATION")
+    private fun applyTheme() {
+        Pal.setup(prefs.getInt("accent", 0), isDark())
+        window.statusBarColor = Pal.bg
+        window.navigationBarColor = Pal.bg
+        window.decorView.systemUiVisibility = if (Pal.dark) 0 else
+            (View.SYSTEM_UI_FLAG_LIGHT_STATUS_BAR or View.SYSTEM_UI_FLAG_LIGHT_NAVIGATION_BAR)
+    }
+
+    private fun rebuild() {
+        applyTheme()
+        val p = panel
+        setContentView(buildUi())
+        for (m in shown) addBubble(m.second, m.first)
+        applyMode()
+        setState(state)
+        refreshLockUi()
+        showPanel(p)
+        mainLayout.requestFocus()
+    }
+
+    private fun setMode(m: Int) {
+        prefs.edit().putInt("mode", m).apply()
+        rebuild()
+    }
+
+    private fun setAccent(i: Int) {
+        prefs.edit().putInt("accent", i).apply()
+        rebuild()
+    }
+
+    // ================= UI helpers =================
 
     private fun dp(v: Int): Int = (v * resources.displayMetrics.density).toInt()
+
     private fun toast(m: String) = Toast.makeText(this, m, Toast.LENGTH_LONG).show()
 
     private fun box(fill: Int, stroke: Int, radiusDp: Int): GradientDrawable {
@@ -366,24 +629,31 @@ class MainActivity : Activity() {
         return t
     }
 
+    private fun styleChip(t: TextView, selected: Boolean) {
+        if (selected) {
+            val g = GradientDrawable()
+            g.setColor(Pal.accent)
+            g.cornerRadius = dp(14).toFloat()
+            t.background = g
+            t.setTextColor(Pal.onAccent)
+        } else {
+            t.background = box(Pal.alpha(Pal.accent, 38), Pal.border, 14)
+            t.setTextColor(Pal.accent)
+        }
+    }
+
     private fun chip(text: String): TextView {
-        val t = label(text, 13f, C_CYAN, true)
+        val t = label(text, 13f, Pal.accent, true)
         t.gravity = Gravity.CENTER
         t.setPadding(dp(12), dp(8), dp(12), dp(8))
-        t.background = box(Color.argb(38, 0, 240, 255), C_BORDER, 14)
+        styleChip(t, false)
         return t
     }
 
-    private fun hudButton(text: String, filled: Boolean, color: Int): Button {
-        val b = Button(this)
-        b.text = text
-        b.isAllCaps = false
-        b.textSize = 13f
-        b.typeface = Typeface.create(Typeface.MONOSPACE, Typeface.BOLD)
-        b.setTextColor(if (filled) C_BG else color)
-        b.minHeight = 0
-        b.minimumHeight = 0
-        b.setPadding(dp(18), dp(10), dp(18), dp(10))
+    private fun hudButton(text: String, filled: Boolean, color: Int): TextView {
+        val b = label(text, 13f, if (filled) Pal.onAccent else color, true)
+        b.gravity = Gravity.CENTER
+        b.setPadding(dp(18), dp(11), dp(18), dp(11))
         if (filled) {
             val g = GradientDrawable()
             g.setColor(color)
@@ -392,99 +662,156 @@ class MainActivity : Activity() {
         } else {
             b.background = box(Color.TRANSPARENT, color, 24)
         }
-        b.stateListAnimator = null
         return b
     }
+
+    private fun styleField(e: EditText, password: Boolean) {
+        e.setTextColor(Pal.text)
+        e.setHintTextColor(Pal.dim)
+        e.background = box(Pal.field, Pal.border, 12)
+        e.setPadding(dp(12), dp(10), dp(12), dp(10))
+        e.inputType = if (password) (InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_PASSWORD) else InputType.TYPE_CLASS_TEXT
+    }
+
+    private fun switchRow(text: String, checked: Boolean, onChange: (Boolean) -> Unit): Switch {
+        val sw = Switch(this)
+        sw.text = text
+        sw.setTextColor(Pal.text)
+        sw.isChecked = checked
+        sw.setOnCheckedChangeListener { _, v -> onChange(v) }
+        return sw
+    }
+
+    private fun chipGroup(labels: List<String>, perRow: Int, selected: Int, onPick: (Int) -> Unit): LinearLayout {
+        val col = LinearLayout(this)
+        col.orientation = LinearLayout.VERTICAL
+        val chips = ArrayList<TextView>()
+        var row = LinearLayout(this)
+        for (i in labels.indices) {
+            if (i % perRow == 0) {
+                row = LinearLayout(this)
+                row.orientation = LinearLayout.HORIZONTAL
+                col.addView(row, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
+                    topMargin = dp(6)
+                })
+            }
+            val c = chip(labels[i])
+            chips.add(c)
+            row.addView(c, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply {
+                rightMargin = dp(6)
+            })
+            c.setOnClickListener {
+                for (j in chips.indices) styleChip(chips[j], j == i)
+                onPick(i)
+            }
+        }
+        for (j in chips.indices) styleChip(chips[j], j == selected)
+        return col
+    }
+
+    private fun nearest(arr: FloatArray, v: Float): Int {
+        var best = 0
+        for (i in arr.indices) {
+            if (abs(arr[i] - v) < abs(arr[best] - v)) best = i
+        }
+        return best
+    }
+
+    private fun lockLabel(ms: Long): String = when {
+        ms < 0L -> "Never"
+        ms == 0L -> "Instant"
+        ms < 60000L -> (ms / 1000L).toString() + " sec"
+        ms < 3600000L -> (ms / 60000L).toString() + " min"
+        else -> (ms / 3600000L).toString() + " hr"
+    }
+
+    // ================= build UI =================
 
     private fun buildUi(): View {
         val mp = ViewGroup.LayoutParams.MATCH_PARENT
         val wc = ViewGroup.LayoutParams.WRAP_CONTENT
 
         val rootFrame = FrameLayout(this)
-        rootFrame.setBackgroundColor(C_BG)
+        rootFrame.setBackgroundColor(Pal.bg)
 
         val main = LinearLayout(this)
         main.orientation = LinearLayout.VERTICAL
         main.isFocusableInTouchMode = true
-        main.setPadding(dp(14), dp(8), dp(14), dp(8))
+        main.setPadding(dp(14), dp(10), dp(14), dp(10))
         mainLayout = main
 
-        // Header
+        // header
         val header = LinearLayout(this)
         header.orientation = LinearLayout.HORIZONTAL
         header.gravity = Gravity.CENTER_VERTICAL
         val titleBox = LinearLayout(this)
         titleBox.orientation = LinearLayout.VERTICAL
-        val title = label("V.I.C.K.Y.", 20f, C_CYAN, true)
+        val title = label("V.I.C.K.Y.", 20f, Pal.accent, true)
         title.letterSpacing = 0.2f
-        title.setShadowLayer(14f, 0f, 0f, C_CYAN)
-        val sub = label("PERSONAL AI SYSTEM", 9f, C_CYAN_DIM, false)
+        title.setShadowLayer(14f, 0f, 0f, Pal.accent)
+        val sub = label("PERSONAL ASSISTANT", 9f, Pal.dim, false)
         sub.letterSpacing = 0.15f
         titleBox.addView(title)
         titleBox.addView(sub)
         header.addView(titleBox, LinearLayout.LayoutParams(0, wc, 1f))
+        guestBadge = chip("GUEST")
+        guestBadge.setTextColor(Pal.gold)
+        hostBtn = chip("HOST ⇦")
+        hostBtn.setOnClickListener { authenticate(REQ_HOST) }
         langBtn = chip(if (langTag == "hi-IN") "HI" else "EN")
         langBtn.setOnClickListener { toggleLang() }
-        val gear = chip("⚙")
-        gear.setOnClickListener { openSettings() }
+        gearBtn = chip("⚙")
+        gearBtn.setOnClickListener { openSettings() }
+        header.addView(guestBadge, LinearLayout.LayoutParams(wc, wc).apply { leftMargin = dp(8) })
+        header.addView(hostBtn, LinearLayout.LayoutParams(wc, wc).apply { leftMargin = dp(8) })
         header.addView(langBtn, LinearLayout.LayoutParams(wc, wc).apply { leftMargin = dp(8) })
-        header.addView(gear, LinearLayout.LayoutParams(wc, wc).apply { leftMargin = dp(8) })
+        header.addView(gearBtn, LinearLayout.LayoutParams(wc, wc).apply { leftMargin = dp(8) })
         main.addView(header, LinearLayout.LayoutParams(mp, wc))
 
-        // Status
-        statusPill = label("ONLINE • STANDBY", 11f, C_CYAN, true)
+        // status
+        statusPill = label("ONLINE • STANDBY", 11f, Pal.accent, true)
         statusPill.gravity = Gravity.CENTER
         statusPill.setPadding(dp(14), dp(5), dp(14), dp(5))
-        statusPill.background = box(Color.argb(38, 0, 240, 255), C_BORDER, 14)
+        statusPill.background = box(Pal.alpha(Pal.accent, 38), Pal.border, 14)
         main.addView(statusPill, LinearLayout.LayoutParams(wc, wc).apply {
             gravity = Gravity.CENTER_HORIZONTAL
             topMargin = dp(8)
         })
 
-        // Reactor
+        // reactor + controls
         topArea = LinearLayout(this)
         topArea.orientation = LinearLayout.VERTICAL
         topArea.gravity = Gravity.CENTER_HORIZONTAL
-
         arc = ArcView(this)
         arc.setOnClickListener { toggleVoice() }
-        topArea.addView(arc, LinearLayout.LayoutParams(mp, dp(170)))
-
-        wave = WaveView(this)
-        val waveBox = FrameLayout(this)
-        waveBox.background = box(C_PANEL, C_BORDER, 16)
-        waveBox.addView(wave, FrameLayout.LayoutParams(mp, mp))
-        topArea.addView(waveBox, LinearLayout.LayoutParams(mp, dp(40)))
-
+        topArea.addView(arc, LinearLayout.LayoutParams(mp, dp(270)))
         val controls = LinearLayout(this)
         controls.orientation = LinearLayout.HORIZONTAL
         controls.gravity = Gravity.CENTER
-        micBtn = hudButton("ACTIVATE VOICE", true, C_CYAN)
+        micBtn = hudButton("ACTIVATE VOICE", true, Pal.accent)
         micBtn.setOnClickListener { toggleVoice() }
-        val stopBtn = hudButton("■", false, C_CYAN)
+        val stopBtn = hudButton("■", false, Pal.accent)
         stopBtn.setOnClickListener { stopEverything() }
         controls.addView(micBtn, LinearLayout.LayoutParams(wc, wc))
         controls.addView(stopBtn, LinearLayout.LayoutParams(wc, wc).apply { leftMargin = dp(10) })
-        topArea.addView(controls, LinearLayout.LayoutParams(mp, wc).apply { topMargin = dp(8) })
+        topArea.addView(controls, LinearLayout.LayoutParams(mp, wc).apply { topMargin = dp(4) })
         main.addView(topArea, LinearLayout.LayoutParams(mp, wc))
 
-        // Chat
+        // chat terminal
         val chatPanel = LinearLayout(this)
         chatPanel.orientation = LinearLayout.VERTICAL
-        chatPanel.background = box(C_PANEL, C_BORDER, 20)
+        chatPanel.background = box(Pal.panel, Pal.border, 20)
         chatPanel.setPadding(dp(12), dp(10), dp(12), dp(10))
-
         val chatHead = LinearLayout(this)
         chatHead.orientation = LinearLayout.HORIZONTAL
         chatHead.gravity = Gravity.CENTER_VERTICAL
-        val chatTitle = label("● COMM TERMINAL", 11f, C_CYAN, true)
-        val clear = label("CLEAR LOG", 10f, C_CYAN_DIM, false)
+        val chatTitle = label("● COMM TERMINAL", 11f, Pal.accent, true)
+        val clear = label("CLEAR LOG", 10f, Pal.dim, false)
         clear.setPadding(dp(8), dp(4), dp(0), dp(4))
         clear.setOnClickListener { clearChat() }
         chatHead.addView(chatTitle, LinearLayout.LayoutParams(0, wc, 1f))
         chatHead.addView(clear)
         chatPanel.addView(chatHead, LinearLayout.LayoutParams(mp, wc))
-
         scroll = ScrollView(this)
         chatBox = LinearLayout(this)
         chatBox.orientation = LinearLayout.VERTICAL
@@ -493,17 +820,14 @@ class MainActivity : Activity() {
             topMargin = dp(6)
             bottomMargin = dp(6)
         })
-
         val inputRow = LinearLayout(this)
         inputRow.orientation = LinearLayout.HORIZONTAL
         inputRow.gravity = Gravity.CENTER_VERTICAL
         input = EditText(this)
         input.hint = "Type a command…"
-        input.setHintTextColor(C_CYAN_DIM)
-        input.setTextColor(C_TEXT)
-        input.textSize = 15f
-        input.background = box(Color.argb(204, 2, 8, 19), C_BORDER, 14)
+        styleField(input, false)
         input.setPadding(dp(12), dp(8), dp(12), dp(8))
+        input.textSize = 15f
         input.inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_FLAG_MULTI_LINE
         input.maxLines = 3
         input.setOnFocusChangeListener { _, has ->
@@ -511,98 +835,67 @@ class MainActivity : Activity() {
         }
         val micSmall = chip("🎤")
         micSmall.setOnClickListener { toggleVoice() }
-        val sendBtn = hudButton("➤", true, C_CYAN)
+        val sendBtn = hudButton("➤", true, Pal.accent)
         sendBtn.setOnClickListener { sendTyped() }
         inputRow.addView(input, LinearLayout.LayoutParams(0, wc, 1f))
         inputRow.addView(micSmall, LinearLayout.LayoutParams(wc, wc).apply { leftMargin = dp(6) })
         inputRow.addView(sendBtn, LinearLayout.LayoutParams(wc, wc).apply { leftMargin = dp(6) })
         chatPanel.addView(inputRow, LinearLayout.LayoutParams(mp, wc))
-        main.addView(chatPanel, LinearLayout.LayoutParams(mp, 0, 1f).apply { topMargin = dp(8) })
+        main.addView(chatPanel, LinearLayout.LayoutParams(mp, 0, 1f).apply { topMargin = dp(6) })
         rootFrame.addView(main, FrameLayout.LayoutParams(mp, mp))
 
-        // ---------- Settings ----------
-        settingsPanel = ScrollView(this)
-        settingsPanel.setBackgroundColor(C_BG)
-        settingsPanel.visibility = View.GONE
-        val sp = LinearLayout(this)
-        sp.orientation = LinearLayout.VERTICAL
-        sp.setPadding(dp(18), dp(24), dp(18), dp(24))
+        // settings panel
+        settingsScroll = ScrollView(this)
+        settingsScroll.setBackgroundColor(Pal.bg)
+        settingsScroll.visibility = View.GONE
+        settingsBox = LinearLayout(this)
+        settingsBox.orientation = LinearLayout.VERTICAL
+        settingsBox.setPadding(dp(18), dp(22), dp(18), dp(28))
+        settingsScroll.addView(settingsBox, ViewGroup.LayoutParams(mp, wc))
+        rootFrame.addView(settingsScroll, FrameLayout.LayoutParams(mp, mp))
 
-        sp.addView(label("SYSTEM CONFIG", 18f, C_CYAN, true))
+        // history panel
+        historyPanel = LinearLayout(this)
+        historyPanel.orientation = LinearLayout.VERTICAL
+        historyPanel.setBackgroundColor(Pal.bg)
+        historyPanel.setPadding(dp(16), dp(22), dp(16), dp(16))
+        historyPanel.visibility = View.GONE
+        val hh = LinearLayout(this)
+        hh.orientation = LinearLayout.HORIZONTAL
+        hh.gravity = Gravity.CENTER_VERTICAL
+        val back = chip("←")
+        back.setOnClickListener { showPanel(PANEL_SETTINGS) }
+        hh.addView(back)
+        hh.addView(label("HISTORY", 18f, Pal.accent, true), LinearLayout.LayoutParams(0, wc, 1f).apply { leftMargin = dp(12) })
+        val clearAll = chip("CLEAR ALL")
+        clearAll.setTextColor(Pal.red)
+        clearAll.setOnClickListener {
+            hist.clear()
+            saveHist()
+            populateHistory()
+        }
+        hh.addView(clearAll)
+        historyPanel.addView(hh, LinearLayout.LayoutParams(mp, wc))
+        historyPanel.addView(label("Swipe left on an item to delete", 10f, Pal.dim, false), LinearLayout.LayoutParams(wc, wc).apply { topMargin = dp(8) })
+        val hs = ScrollView(this)
+        histBox = LinearLayout(this)
+        histBox.orientation = LinearLayout.VERTICAL
+        hs.addView(histBox, ViewGroup.LayoutParams(mp, wc))
+        historyPanel.addView(hs, LinearLayout.LayoutParams(mp, 0, 1f).apply { topMargin = dp(8) })
+        rootFrame.addView(historyPanel, FrameLayout.LayoutParams(mp, mp))
 
-        // API Key
-        sp.addView(label("GEMINI API KEY", 11f, C_CYAN_DIM, false), LinearLayout.LayoutParams(wc, wc).apply { topMargin = dp(18) })
-        keyInput = EditText(this)
-        keyInput.hint = "Paste API key"
-        keyInput.setHintTextColor(C_CYAN_DIM)
-        keyInput.setTextColor(C_TEXT)
-        keyInput.background = box(Color.argb(204, 2, 8, 19), C_BORDER, 12)
-        keyInput.setPadding(dp(12), dp(10), dp(12), dp(10))
-        keyInput.inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_PASSWORD
-        sp.addView(keyInput, LinearLayout.LayoutParams(mp, wc).apply { topMargin = dp(6) })
-        keyStatus = label("", 11f, C_GREEN, false)
-        sp.addView(keyStatus, LinearLayout.LayoutParams(wc, wc).apply { topMargin = dp(6) })
-
-        val keyRow = LinearLayout(this)
-        keyRow.orientation = LinearLayout.HORIZONTAL
-        val saveKeyBtn = hudButton("SAVE KEY", true, C_CYAN)
-        saveKeyBtn.setOnClickListener { onSaveKey() }
-        val delKeyBtn = hudButton("DELETE KEY", false, C_RED)
-        delKeyBtn.setOnClickListener { onDeleteKey() }
-        keyRow.addView(saveKeyBtn)
-        keyRow.addView(delKeyBtn, LinearLayout.LayoutParams(wc, wc).apply { leftMargin = dp(10) })
-        sp.addView(keyRow, LinearLayout.LayoutParams(wc, wc).apply { topMargin = dp(10) })
-
-        // Model Dropdown
-        sp.addView(label("MODEL", 11f, C_CYAN_DIM, false), LinearLayout.LayoutParams(wc, wc).apply { topMargin = dp(22) })
-        modelSpinner = Spinner(this)
-        val adapter = ArrayAdapter(this, android.R.layout.simple_spinner_dropdown_item, MODEL_OPTIONS)
-        modelSpinner.adapter = adapter
-        modelSpinner.setBackgroundColor(Color.argb(204, 2, 8, 19))
-        sp.addView(modelSpinner, LinearLayout.LayoutParams(mp, wc).apply { topMargin = dp(6) })
-
-        // Switches
-        continuousSwitch = Switch(this)
-        continuousSwitch.text = "Continuous Voice (Always Listen)"
-        continuousSwitch.setTextColor(C_TEXT)
-        continuousSwitch.isChecked = continuousMode
-        sp.addView(continuousSwitch, LinearLayout.LayoutParams(mp, wc).apply { topMargin = dp(18) })
-
-        guestSwitch = Switch(this)
-        guestSwitch.text = "Guest Mode"
-        guestSwitch.setTextColor(C_TEXT)
-        guestSwitch.isChecked = isGuestMode
-        sp.addView(guestSwitch, LinearLayout.LayoutParams(mp, wc).apply { topMargin = dp(12) })
-
-        searchSwitch = Switch(this)
-        searchSwitch.text = "Google Search (paid key चाहिए)"
-        searchSwitch.setTextColor(C_TEXT)
-        sp.addView(searchSwitch, LinearLayout.LayoutParams(mp, wc).apply { topMargin = dp(12) })
-
-        val doneBtn = hudButton("DONE", true, C_CYAN)
-        doneBtn.setOnClickListener { closeSettings() }
-        sp.addView(doneBtn, LinearLayout.LayoutParams(wc, wc).apply { topMargin = dp(24) })
-
-        sp.addView(
-            label("Guest Mode में owner की memory बंद रहती है।\nMain में वापस आने के लिए PIN/Fingerprint लगेगा।", 10f, C_CYAN_DIM, false),
-            LinearLayout.LayoutParams(wc, wc).apply { topMargin = dp(14) }
-        )
-
-        settingsPanel.addView(sp, ViewGroup.LayoutParams(mp, wc))
-        rootFrame.addView(settingsPanel, FrameLayout.LayoutParams(mp, mp))
-
-        // Lock overlay
+        // lock overlay
         lockOverlay = LinearLayout(this)
         lockOverlay.orientation = LinearLayout.VERTICAL
         lockOverlay.gravity = Gravity.CENTER
-        lockOverlay.setBackgroundColor(C_BG)
+        lockOverlay.setBackgroundColor(Pal.bg)
         lockOverlay.isClickable = true
-        val lockTitle = label("V.I.C.K.Y.", 28f, C_CYAN, true)
+        val lockTitle = label("V.I.C.K.Y.", 28f, Pal.accent, true)
         lockTitle.letterSpacing = 0.2f
-        lockTitle.setShadowLayer(16f, 0f, 0f, C_CYAN)
+        lockTitle.setShadowLayer(16f, 0f, 0f, Pal.accent)
         lockOverlay.addView(lockTitle)
-        lockOverlay.addView(label("LOCKED", 12f, C_CYAN_DIM, false), LinearLayout.LayoutParams(wc, wc).apply { topMargin = dp(6) })
-        val unlockBtn = hudButton("UNLOCK", true, C_CYAN)
+        lockOverlay.addView(label("LOCKED", 12f, Pal.dim, false), LinearLayout.LayoutParams(wc, wc).apply { topMargin = dp(6) })
+        val unlockBtn = hudButton("UNLOCK", true, Pal.accent)
         unlockBtn.setOnClickListener { if (!authInProgress) authenticate(REQ_UNLOCK) }
         lockOverlay.addView(unlockBtn, LinearLayout.LayoutParams(wc, wc).apply { topMargin = dp(26) })
         rootFrame.addView(lockOverlay, FrameLayout.LayoutParams(mp, mp))
@@ -610,12 +903,314 @@ class MainActivity : Activity() {
         return rootFrame
     }
 
-    // ---------- lock / settings ----------
+    // ================= panels =================
+
+    private fun showPanel(p: Int) {
+        panel = p
+        settingsScroll.visibility = if (p == PANEL_SETTINGS) View.VISIBLE else View.GONE
+        historyPanel.visibility = if (p == PANEL_HISTORY) View.VISIBLE else View.GONE
+        if (p == PANEL_SETTINGS) populateSettings()
+        if (p == PANEL_HISTORY) populateHistory()
+        if (p != PANEL_NONE) hideKeyboard()
+    }
+
+    private fun openSettings() {
+        if (loadKey() == null) showPanel(PANEL_SETTINGS) else authenticate(REQ_SETTINGS)
+    }
+
+    private fun closeSettings() {
+        if (loadKey() == null) {
+            toast("पहले API key सेव करें")
+            return
+        }
+        val f = customModelField
+        if (f != null) {
+            val m = f.text.toString().trim()
+            if (m.isNotEmpty()) prefs.edit().putString("model", m).apply()
+        }
+        showPanel(PANEL_NONE)
+    }
+
+    private fun populateSettings() {
+        settingsBox.removeAllViews()
+        val mp = ViewGroup.LayoutParams.MATCH_PARENT
+        val wc = ViewGroup.LayoutParams.WRAP_CONTENT
+
+        fun add(v: View, top: Int) {
+            settingsBox.addView(v, LinearLayout.LayoutParams(mp, wc).apply { topMargin = dp(top) })
+        }
+        fun title(s: String): TextView = label(s, 11f, Pal.dim, true)
+
+        val head = LinearLayout(this)
+        head.orientation = LinearLayout.HORIZONTAL
+        head.gravity = Gravity.CENTER_VERTICAL
+        head.addView(label("SYSTEM CONFIG", 18f, Pal.accent, true), LinearLayout.LayoutParams(0, wc, 1f))
+        val closeX = chip("✕")
+        closeX.setOnClickListener { closeSettings() }
+        head.addView(closeX)
+        add(head, 0)
+
+        // API key
+        add(title("GEMINI API KEY"), 18)
+        val keyIn = EditText(this)
+        keyIn.hint = "Paste API key"
+        styleField(keyIn, true)
+        add(keyIn, 6)
+        val keyStatus = label("", 11f, Pal.green, false)
+        fun refreshKey() {
+            val k = loadKey()
+            keyStatus.text = if (k == null) "KEY: NOT SET" else "KEY: ••••" + k.takeLast(4)
+        }
+        refreshKey()
+        add(keyStatus, 6)
+        val keyRow = LinearLayout(this)
+        keyRow.orientation = LinearLayout.HORIZONTAL
+        val saveB = hudButton("SAVE KEY", true, Pal.accent)
+        saveB.setOnClickListener {
+            val k = keyIn.text.toString().trim()
+            if (k.length < 20) {
+                toast("key पूरी चिपकाएँ")
+                return@setOnClickListener
+            }
+            try {
+                prefs.edit().putString("k", encrypt(k)).apply()
+            } catch (e: Exception) {
+                toast("सेव नहीं हुई: " + e.message)
+                return@setOnClickListener
+            }
+            keyIn.setText("")
+            refreshKey()
+            toast("Key सेव हो गई")
+        }
+        val delB = hudButton("DELETE KEY", false, Pal.red)
+        delB.setOnClickListener {
+            prefs.edit().remove("k").apply()
+            refreshKey()
+            toast("Key मिटा दी गई")
+        }
+        keyRow.addView(saveB, LinearLayout.LayoutParams(0, wc, 1f))
+        keyRow.addView(delB, LinearLayout.LayoutParams(0, wc, 1f).apply { leftMargin = dp(10) })
+        add(keyRow, 10)
+
+        // model
+        add(title("MODEL"), 22)
+        val curModel = prefs.getString("model", DEFAULT_MODEL) ?: DEFAULT_MODEL
+        add(chipGroup(MODEL_OPTIONS, 2, MODEL_OPTIONS.indexOf(curModel)) {
+            prefs.edit().putString("model", MODEL_OPTIONS[it]).apply()
+            populateSettings()
+        }, 4)
+        val cm = EditText(this)
+        cm.hint = "custom model name"
+        styleField(cm, false)
+        cm.setText(curModel)
+        customModelField = cm
+        add(cm, 8)
+        add(switchRow("Google Search (paid key चाहिए)", prefs.getBoolean("search", false)) { v ->
+            prefs.edit().putBoolean("search", v).apply()
+        }, 14)
+
+        // appearance
+        add(title("APPEARANCE"), 26)
+        add(chipGroup(listOf("DARK", "LIGHT", "AUTO"), 3, prefs.getInt("mode", 0)) { setMode(it) }, 4)
+        add(chipGroup(Pal.accentNames, 3, prefs.getInt("accent", 0)) { setAccent(it) }, 8)
+
+        // security
+        add(title("AUTO-LOCK AFTER: " + lockLabel(lockMs).uppercase()), 26)
+        val lockOpts = longArrayOf(0L, 30000L, 60000L, 300000L, 900000L, -1L)
+        var lockSel = -1
+        for (i in lockOpts.indices) {
+            if (lockOpts[i] == lockMs) lockSel = i
+        }
+        add(chipGroup(listOf("INSTANT", "30 SEC", "1 MIN", "5 MIN", "15 MIN", "NEVER"), 3, lockSel) {
+            setLock(lockOpts[it])
+            populateSettings()
+        }, 4)
+        add(label("Voice: “lock 5 minute” / “लॉक 10 मिनट कर दो”", 10f, Pal.dim, false), 8)
+
+        // voice
+        add(title("VOICE INPUT LANGUAGE"), 26)
+        add(chipGroup(listOf("HINDI (hi-IN)", "ENGLISH (en-IN)"), 2, if (langTag == "hi-IN") 0 else 1) {
+            langTag = if (it == 0) "hi-IN" else "en-IN"
+            prefs.edit().putString("lang", langTag).apply()
+            langBtn.text = if (it == 0) "HI" else "EN"
+            populateSettings()
+        }, 4)
+        add(title("VOICE TONE"), 20)
+        val pitchVals = floatArrayOf(0.75f, 0.85f, 1.0f, 1.2f)
+        add(chipGroup(listOf("DEEP", "MALE", "NORMAL", "HIGH"), 4, nearest(pitchVals, prefs.getFloat("tts_pitch", 0.85f))) {
+            prefs.edit().putFloat("tts_pitch", pitchVals[it]).apply()
+        }, 4)
+        add(title("SPEAKING SPEED"), 16)
+        val rateVals = floatArrayOf(0.8f, 0.92f, 1.0f, 1.2f)
+        add(chipGroup(listOf("SLOW", "CALM", "NORMAL", "FAST"), 4, nearest(rateVals, prefs.getFloat("tts_rate", 0.92f))) {
+            prefs.edit().putFloat("tts_rate", rateVals[it]).apply()
+        }, 4)
+        val hindiLang = langTag == "hi-IN"
+        val vs = voiceList(hindiLang)
+        if (vs.isNotEmpty()) {
+            add(title("VOICE PICKER (tap to hear)"), 16)
+            val vkey = if (hindiLang) "voice_hi" else "voice_en"
+            val saved = prefs.getString(vkey, null)
+            val labels = ArrayList<String>()
+            labels.add("DEFAULT")
+            for (i in vs.indices) labels.add("VOICE " + (i + 1))
+            var vsel = 0
+            for (i in vs.indices) {
+                if (vs[i].name == saved) vsel = i + 1
+            }
+            add(chipGroup(labels, 3, vsel) { idx ->
+                if (idx == 0) {
+                    prefs.edit().remove(vkey).apply()
+                } else {
+                    prefs.edit().putString(vkey, vs[idx - 1].name).apply()
+                }
+                speak(if (hindiLang) "नमस्ते, मैं विकी हूँ।" else "Hello, I am Vicky.")
+            }, 4)
+        }
+        add(switchRow("Continuous voice (always listen)", prefs.getBoolean("conv", false)) { v ->
+            prefs.edit().putBoolean("conv", v).apply()
+        }, 18)
+        add(switchRow("Speak typed replies too", prefs.getBoolean("speak_typed", false)) { v ->
+            prefs.edit().putBoolean("speak_typed", v).apply()
+        }, 6)
+
+        // privacy
+        add(title("PRIVACY"), 26)
+        val hb = hudButton("VIEW HISTORY (" + hist.size + ")", false, Pal.accent)
+        hb.setOnClickListener { showPanel(PANEL_HISTORY) }
+        add(hb, 6)
+        val gb = hudButton("ENTER GUEST MODE", false, Pal.gold)
+        gb.setOnClickListener { enterGuest() }
+        add(gb, 10)
+        val done = hudButton("DONE", true, Pal.accent)
+        done.setOnClickListener { closeSettings() }
+        add(done, 26)
+    }
+
+    private fun populateHistory() {
+        histBox.removeAllViews()
+        if (hist.isEmpty()) {
+            histBox.addView(label("NO HISTORY", 12f, Pal.dim, false), LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT
+            ).apply { topMargin = dp(20) })
+            return
+        }
+        for (i in hist.indices.reversed()) {
+            histBox.addView(historyRow(hist[i]), LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT
+            ).apply { topMargin = dp(8) })
+        }
+    }
+
+    private fun historyRow(e: HistEntry): View {
+        val frame = FrameLayout(this)
+        val del = label("DELETE", 12f, Color.WHITE, true)
+        del.gravity = Gravity.CENTER
+        del.background = box(Pal.red, Pal.red, 14)
+        del.setOnClickListener {
+            hist.remove(e)
+            saveHist()
+            (frame.parent as? ViewGroup)?.removeView(frame)
+        }
+        frame.addView(del, FrameLayout.LayoutParams(dp(90), ViewGroup.LayoutParams.MATCH_PARENT).apply {
+            gravity = Gravity.END
+        })
+
+        val card = LinearLayout(this)
+        card.orientation = LinearLayout.VERTICAL
+        card.background = box(Pal.card, Pal.border, 14)
+        card.setPadding(dp(12), dp(10), dp(12), dp(10))
+        val ts = label(SimpleDateFormat("dd MMM, hh:mm a", Locale.getDefault()).format(Date(e.ts)), 9f, Pal.dim, false)
+        val q = TextView(this)
+        q.text = e.q
+        q.textSize = 14f
+        q.setTextColor(Pal.accent)
+        q.typeface = Typeface.DEFAULT_BOLD
+        q.maxLines = 2
+        q.ellipsize = TextUtils.TruncateAt.END
+        val a = TextView(this)
+        a.text = e.a
+        a.textSize = 13f
+        a.setTextColor(Pal.text)
+        a.maxLines = 3
+        a.ellipsize = TextUtils.TruncateAt.END
+        card.addView(ts)
+        card.addView(q, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
+            topMargin = dp(4)
+        })
+        card.addView(a, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
+            topMargin = dp(4)
+        })
+        frame.addView(card, FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT))
+
+        var expanded = false
+        card.setOnTouchListener(object : View.OnTouchListener {
+            var downX = 0f
+            var downY = 0f
+            var startTx = 0f
+            var swiping = false
+            override fun onTouch(v: View, ev: MotionEvent): Boolean {
+                val reveal = dp(90).toFloat()
+                when (ev.actionMasked) {
+                    MotionEvent.ACTION_DOWN -> {
+                        downX = ev.rawX
+                        downY = ev.rawY
+                        startTx = v.translationX
+                        swiping = false
+                        return true
+                    }
+                    MotionEvent.ACTION_MOVE -> {
+                        val dx = ev.rawX - downX
+                        val dy = ev.rawY - downY
+                        if (!swiping && abs(dx) > dp(10) && abs(dx) > abs(dy)) {
+                            swiping = true
+                            v.parent.requestDisallowInterceptTouchEvent(true)
+                        }
+                        if (swiping) v.translationX = (startTx + dx).coerceIn(-reveal, 0f)
+                        return true
+                    }
+                    MotionEvent.ACTION_UP -> {
+                        if (swiping) {
+                            val open = v.translationX < -reveal / 2f
+                            v.animate().translationX(if (open) -reveal else 0f).setDuration(150).start()
+                        } else if (v.translationX < 0f) {
+                            v.animate().translationX(0f).setDuration(150).start()
+                        } else {
+                            expanded = !expanded
+                            a.maxLines = if (expanded) 200 else 3
+                            q.maxLines = if (expanded) 20 else 2
+                        }
+                        return true
+                    }
+                    MotionEvent.ACTION_CANCEL -> {
+                        if (swiping) {
+                            val open = v.translationX < -reveal / 2f
+                            v.animate().translationX(if (open) -reveal else 0f).setDuration(150).start()
+                        }
+                        return true
+                    }
+                }
+                return false
+            }
+        })
+        return frame
+    }
+
+    // ================= lock / guest =================
+
+    private fun refreshLockUi() {
+        lockOverlay.visibility = if (unlocked || guest || lockMs < 0L) View.GONE else View.VISIBLE
+    }
+
+    private fun setLock(ms: Long) {
+        lockMs = ms
+        prefs.edit().putLong("lock_ms", ms).apply()
+    }
 
     private fun authenticate(req: Int) {
         val km = getSystemService(Context.KEYGUARD_SERVICE) as KeyguardManager
         if (!km.isDeviceSecure) {
-            if (req == REQ_UNLOCK) toast("फ़ोन में PIN/फ़िंगरप्रिंट लगाएँ")
+            if (req == REQ_UNLOCK) toast("फ़ोन में PIN/फ़िंगरप्रिंट लगाएँ, वरना VICKY लॉक नहीं होगा")
             onAuthOk(req)
             return
         }
@@ -630,107 +1225,48 @@ class MainActivity : Activity() {
 
     override fun onActivityResult(requestCode: Int, resultCode: Int, data: Intent?) {
         super.onActivityResult(requestCode, resultCode, data)
-        authInProgress = false
-        if (resultCode == RESULT_OK) {
-            pausedAt = System.currentTimeMillis()
-            onAuthOk(requestCode)
+        if (requestCode == REQ_UNLOCK || requestCode == REQ_SETTINGS || requestCode == REQ_HOST) {
+            authInProgress = false
+            skipNextLock = true
+            if (resultCode == RESULT_OK) onAuthOk(requestCode)
         }
     }
 
     private fun onAuthOk(req: Int) {
-        when (req) {
-            REQ_UNLOCK -> {
-                unlocked = true
-                lockOverlay.visibility = View.GONE
-                if (loadKey() == null) showSettings()
-            }
-            REQ_SETTINGS -> showSettings()
-            REQ_EXIT_GUEST -> {
-                isGuestMode = false
-                prefs.edit().putBoolean("guest", false).apply()
-                guestSwitch.isChecked = false
-                updateGuestUi()
-                toast("Owner Mode सक्रिय")
-            }
+        if (req == REQ_UNLOCK) {
+            unlocked = true
+            refreshLockUi()
+            if (!guest && loadKey() == null) showPanel(PANEL_SETTINGS)
+        } else if (req == REQ_SETTINGS) {
+            showPanel(PANEL_SETTINGS)
+        } else if (req == REQ_HOST) {
+            leaveGuest()
         }
     }
 
-    private fun openSettings() {
-        if (loadKey() == null) showSettings() else authenticate(REQ_SETTINGS)
+    private fun enterGuest() {
+        if (sendBusy) return
+        guest = true
+        prefs.edit().putBoolean("guest", true).apply()
+        clearChat()
+        showPanel(PANEL_NONE)
+        applyMode()
+        refreshLockUi()
     }
 
-    private fun showSettings() {
-        val savedModel = prefs.getString("model", DEFAULT_MODEL) ?: DEFAULT_MODEL
-        val idx = MODEL_OPTIONS.indexOf(savedModel).coerceAtLeast(0)
-        modelSpinner.setSelection(idx)
-        searchSwitch.isChecked = prefs.getBoolean("search", false)
-        continuousSwitch.isChecked = continuousMode
-        guestSwitch.isChecked = isGuestMode
-        refreshKeyStatus()
-        settingsPanel.visibility = View.VISIBLE
+    private fun leaveGuest() {
+        guest = false
+        prefs.edit().putBoolean("guest", false).apply()
+        unlocked = true
+        clearChat()
+        applyMode()
+        refreshLockUi()
     }
 
-    private fun closeSettings() {
-        if (loadKey() == null) {
-            toast("पहले API key सेव करें")
-            return
-        }
-        val selectedModel = MODEL_OPTIONS.getOrElse(modelSpinner.selectedItemPosition) { DEFAULT_MODEL }
-        continuousMode = continuousSwitch.isChecked
-        val newGuest = guestSwitch.isChecked
-
-        if (isGuestMode && !newGuest) {
-            authenticate(REQ_EXIT_GUEST)
-            settingsPanel.visibility = View.GONE
-            return
-        }
-
-        isGuestMode = newGuest
-        prefs.edit()
-            .putString("model", selectedModel)
-            .putBoolean("search", searchSwitch.isChecked)
-            .putBoolean("continuous", continuousMode)
-            .putBoolean("guest", isGuestMode)
-            .apply()
-        settingsPanel.visibility = View.GONE
-        updateGuestUi()
-    }
-
-    private fun updateGuestUi() {
-        if (isGuestMode) {
-            statusPill.text = "GUEST MODE"
-            statusPill.setTextColor(C_AMBER)
-        } else {
-            setState(state)
-        }
-    }
-
-    private fun refreshKeyStatus() {
-        val k = loadKey()
-        keyStatus.text = if (k == null) "KEY: NOT SET" else "KEY: ••••" + k.takeLast(4)
-    }
-
-    private fun onSaveKey() {
-        val k = keyInput.text.toString().trim()
-        if (k.length < 20) {
-            toast("key पूरी चिपकाएँ")
-            return
-        }
-        try {
-            saveKey(k)
-        } catch (e: Exception) {
-            toast("सेव नहीं हुई: " + e.message)
-            return
-        }
-        keyInput.setText("")
-        refreshKeyStatus()
-        toast("Key सेव हो गई")
-    }
-
-    private fun onDeleteKey() {
-        prefs.edit().remove("k").apply()
-        refreshKeyStatus()
-        toast("Key मिटा दी गई")
+    private fun applyMode() {
+        gearBtn.visibility = if (guest) View.GONE else View.VISIBLE
+        guestBadge.visibility = if (guest) View.VISIBLE else View.GONE
+        hostBtn.visibility = if (guest) View.VISIBLE else View.GONE
     }
 
     private fun toggleLang() {
@@ -746,40 +1282,32 @@ class MainActivity : Activity() {
         mainLayout.requestFocus()
     }
 
-    // ---------- state ----------
+    // ================= state =================
 
     private fun setState(s: Int) {
         state = s
         arc.state = s
-        if (isGuestMode) {
-            statusPill.text = "GUEST MODE"
-            statusPill.setTextColor(C_AMBER)
-        } else {
-            when (s) {
-                ST_LISTEN -> {
-                    statusPill.text = "LISTENING"
-                    statusPill.setTextColor(C_GREEN)
-                    micBtn.text = "STOP LISTENING"
-                    wave.level = 0.2f
-                }
-                ST_THINK -> {
-                    statusPill.text = "PROCESSING"
-                    statusPill.setTextColor(C_AMBER)
-                    micBtn.text = "ACTIVATE VOICE"
-                    wave.level = 0.3f
-                }
-                ST_SPEAK -> {
-                    statusPill.text = "SPEAKING"
-                    statusPill.setTextColor(C_CYAN)
-                    micBtn.text = "ACTIVATE VOICE"
-                    wave.level = 0.7f
-                }
-                else -> {
-                    statusPill.text = "ONLINE • STANDBY"
-                    statusPill.setTextColor(C_CYAN)
-                    micBtn.text = "ACTIVATE VOICE"
-                    wave.level = 0.05f
-                }
+        arc.mood = if (s == ST_SPEAK || s == ST_IDLE) mood else 0
+        when (s) {
+            ST_LISTEN -> {
+                statusPill.text = "LISTENING"
+                statusPill.setTextColor(Pal.green)
+                micBtn.text = "STOP LISTENING"
+            }
+            ST_THINK -> {
+                statusPill.text = "PROCESSING"
+                statusPill.setTextColor(Pal.amber)
+                micBtn.text = "ACTIVATE VOICE"
+            }
+            ST_SPEAK -> {
+                statusPill.text = "SPEAKING"
+                statusPill.setTextColor(Pal.accent)
+                micBtn.text = "ACTIVATE VOICE"
+            }
+            else -> {
+                statusPill.text = "ONLINE • STANDBY"
+                statusPill.setTextColor(Pal.accent)
+                micBtn.text = "ACTIVATE VOICE"
             }
         }
     }
@@ -796,37 +1324,50 @@ class MainActivity : Activity() {
         if (state == ST_SPEAK) setState(ST_IDLE)
     }
 
-    // ---------- chat ----------
+    private fun moodOf(s: String): Int {
+        val t = s.lowercase(Locale.ROOT)
+        if (t.startsWith("⚠")) return 2
+        if (listOf("sorry", "unable", "cannot", "can't", "खेद", "माफ़", "असमर्थ").any { t.contains(it) }) return 3
+        if (listOf("congrat", "great", "excellent", "बधाई", "शानदार", "बढ़िया", "बहुत अच्छा").any { t.contains(it) }) return 1
+        return 0
+    }
+
+    // ================= chat =================
 
     private fun addBubble(text: String, isUser: Boolean): TextView {
+        val wrapW = ViewGroup.LayoutParams.WRAP_CONTENT
         val wrap = LinearLayout(this)
         wrap.orientation = LinearLayout.VERTICAL
-        val tag = label(if (isUser) "YOU" else "VICKY // AI", 9f, C_CYAN_DIM, false)
+        val tag = label(if (isUser) "YOU" else "VICKY // AI", 9f, Pal.dim, false)
         val bubble = TextView(this)
         bubble.text = text
         bubble.textSize = 15f
-        bubble.setTextColor(C_TEXT)
+        bubble.setTextColor(Pal.text)
         bubble.setTextIsSelectable(true)
         bubble.setPadding(dp(12), dp(8), dp(12), dp(8))
-        bubble.background = if (isUser) box(C_USER_BG, C_USER_BORDER, 16) else box(C_AI_BG, C_AI_BORDER, 16)
+        bubble.background = if (isUser) box(Pal.userBg, Pal.userBorder, 16) else box(Pal.aiBg, Pal.aiBorder, 16)
         val side = if (isUser) Gravity.END else Gravity.START
-        wrap.addView(tag, LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
+        wrap.addView(tag, LinearLayout.LayoutParams(wrapW, wrapW).apply {
             gravity = side
             bottomMargin = dp(2)
         })
-        wrap.addView(bubble, LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
-            gravity = side
-        })
-        chatBox.addView(wrap, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
+        wrap.addView(bubble, LinearLayout.LayoutParams(wrapW, wrapW).apply { gravity = side })
+        chatBox.addView(wrap, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, wrapW).apply {
             topMargin = dp(6)
         })
         scroll.post { scroll.fullScroll(View.FOCUS_DOWN) }
         return bubble
     }
 
+    private fun addMsg(isUser: Boolean, text: String) {
+        shown.add(Pair(isUser, text))
+        addBubble(text, isUser)
+    }
+
     private fun clearChat() {
         if (sendBusy) return
         chatBox.removeAllViews()
+        shown.clear()
         history.clear()
     }
 
@@ -844,40 +1385,27 @@ class MainActivity : Activity() {
         return t.trim()
     }
 
-    private fun detectMood(text: String) {
-        val lower = text.lowercase()
-        arc.mood = when {
-            lower.contains("angry") || lower.contains("गुस्सा") || lower.contains("नाराज") ||
-            lower.contains("hate") || lower.contains("परेशान") -> 2
-            lower.contains("happy") || lower.contains("खुश") || lower.contains("अच्छा") ||
-            lower.contains("love") || lower.contains("प्यार") || lower.contains("thanks") -> 1
-            else -> 0
-        }
-    }
-
     private fun submit(text: String, fromVoice: Boolean) {
         val q = text.trim()
         if (q.isEmpty() || sendBusy) return
+        stopSpeaking()
+        mood = 0
+        addMsg(true, q)
+        val local = localCommand(q)
+        if (local != null) {
+            addMsg(false, local)
+            if (fromVoice) speak(local) else setState(ST_IDLE)
+            return
+        }
         val key = loadKey()
         if (key == null) {
-            showSettings()
+            showPanel(PANEL_SETTINGS)
             return
         }
-
-        if (isGuestMode && (q.contains("main mode", true) || q.contains("owner mode", true) ||
-                    q.contains("guest mode बंद", true) || q.contains("main में आ जाओ", true))) {
-            authenticate(REQ_EXIT_GUEST)
-            return
-        }
-
-        stopSpeaking()
-        detectMood(q)
-        addBubble(q, true)
-        history.add(Pair(true, if (fromVoice) "[VOICE] $q" else q))
+        history.add(Pair(true, if (fromVoice) "[VOICE] " + q else q))
         val waiting = addBubble("…", false)
         sendBusy = true
         setState(ST_THINK)
-
         Thread {
             var failed = false
             val reply = try {
@@ -887,45 +1415,169 @@ class MainActivity : Activity() {
                 "⚠️ " + friendly(e)
             }
             runOnUiThread {
-                val shown = clean(reply)
-                waiting.text = shown
+                val shownText = clean(reply)
+                waiting.text = shownText
+                shown.add(Pair(false, shownText))
                 if (failed) {
                     history.removeAt(history.size - 1)
                 } else {
                     history.add(Pair(false, reply))
-                    detectMood(shown)
+                    if (!guest) {
+                        hist.add(HistEntry(System.currentTimeMillis(), q, shownText))
+                        while (hist.size > 300) hist.removeAt(0)
+                        saveHist()
+                    }
                 }
+                mood = moodOf(shownText)
                 sendBusy = false
                 scroll.post { scroll.fullScroll(View.FOCUS_DOWN) }
-                if (!failed && fromVoice) speak(shown) else setState(ST_IDLE)
+                val speakIt = !failed && (fromVoice || prefs.getBoolean("speak_typed", false))
+                if (speakIt) speak(shownText) else setState(ST_IDLE)
             }
         }.start()
     }
 
-    // ---------- voice ----------
+    // ================= local voice / text commands =================
+
+    private fun normalize(s: String): String {
+        val sb = StringBuilder()
+        for (ch in s.lowercase(Locale.ROOT)) {
+            if (ch in '\u0966'..'\u096F') sb.append('0' + (ch - '\u0966')) else sb.append(ch)
+        }
+        return sb.toString()
+    }
+
+    private fun isTimeQuery(t: String): Boolean {
+        val pats = listOf(
+            "what time is it", "what's the time", "what’s the time", "whats the time", "what is the time",
+            "current time", "what is the date", "what's the date", "what’s the date", "today's date",
+            "todays date", "current date", "what day is it", "kitne baje", "kitna baja", "time kya",
+            "samay kya", "aaj ki tarikh", "aaj ki date", "date kya", "aaj kaun sa din",
+            "कितने बजे", "कितना बजा", "टाइम क्या", "समय क्या", "अभी का समय", "आज की तारीख",
+            "आज की डेट", "डेट क्या", "तारीख क्या", "आज कौन सा दिन", "आज क्या दिन", "कौन सा दिन है"
+        )
+        for (p in pats) {
+            if (t.contains(p)) return true
+        }
+        return false
+    }
+
+    private fun unitMs(tok: String): Long? = when (tok) {
+        "sec", "secs", "second", "seconds", "सेकंड", "सेकेंड", "सेकण्ड" -> 1000L
+        "min", "mins", "minute", "minutes", "मिनट", "मिनिट" -> 60000L
+        "hour", "hours", "hr", "hrs", "घंटा", "घंटे", "घण्टा", "घण्टे", "ghanta", "ghante" -> 3600000L
+        else -> null
+    }
+
+    private fun parseLock(tokens: List<String>): Long? {
+        for (tk in tokens) {
+            if (tk in NEVER_W) return -1L
+            if (tk in NOW_W) return 0L
+        }
+        for (i in 1 until tokens.size) {
+            val u = unitMs(tokens[i]) ?: continue
+            val n = tokens[i - 1].toIntOrNull() ?: NUM_WORDS[tokens[i - 1]] ?: continue
+            val ms = n.toLong() * u
+            if (ms in 1L..86400000L) return ms
+        }
+        return null
+    }
+
+    private fun localCommand(raw: String): String? {
+        val t = normalize(raw)
+        val tokens = t.split(Regex("[\\s,.।!?\"“”']+")).filter { it.isNotEmpty() }
+        if (tokens.isEmpty() || tokens.size > 10) return null
+        val hi = raw.any { it in '\u0900'..'\u097F' }
+        fun r(h: String, e: String): String = if (hi) h else e
+
+        if (isTimeQuery(t)) {
+            val now = Date()
+            val loc = if (hi) Locale("hi", "IN") else Locale.ENGLISH
+            val dateS = SimpleDateFormat("EEEE, d MMMM yyyy", loc).format(now)
+            val timeS = SimpleDateFormat("h:mm a", loc).format(now)
+            return r("अभी समय " + timeS + " है। आज " + dateS + " है।", "It is " + timeS + ", " + dateS + ".")
+        }
+
+        if (guest) {
+            if (t.contains("main mode") || t.contains("owner mode") || t.contains("मेन मोड") ||
+                t.contains("main में") || t.contains("मैन मोड") || t.contains("host mode")
+            ) {
+                authenticate(REQ_HOST)
+                return r("मुख्य मोड के लिए PIN/फ़िंगरप्रिंट लगाइए।", "Please verify with PIN or fingerprint for main mode.")
+            }
+            return null
+        }
+
+        if (tokens.any { it in HIST_W } && tokens.any { it in DEL_W }) {
+            hist.clear()
+            saveHist()
+            clearChat()
+            return r("हिस्ट्री मिटा दी गई।", "History deleted.")
+        }
+        if (t.contains("guest mode") || t.contains("गेस्ट मोड") || t.contains("guest मोड")) {
+            enterGuest()
+            return r("गेस्ट मोड चालू। वापस जाने के लिए HOST दबाएँ।", "Guest mode on. Tap HOST to return.")
+        }
+        if (t.contains("dark mode") || t.contains("डार्क मोड") || t.contains("dark theme")) {
+            setMode(0)
+            return r("डार्क मोड चालू।", "Dark mode on.")
+        }
+        if (t.contains("light mode") || t.contains("लाइट मोड") || t.contains("light theme")) {
+            setMode(1)
+            return r("लाइट मोड चालू।", "Light mode on.")
+        }
+        if (tokens.any { it in THEME_W }) {
+            for (i in COLOR_W.indices) {
+                if (tokens.any { it in COLOR_W[i] }) {
+                    setAccent(i)
+                    return r("थीम बदल दी।", "Theme changed.")
+                }
+            }
+        }
+        if (tokens.any { it == "lock" || it == "लॉक" }) {
+            val ms = parseLock(tokens)
+            if (ms != null) {
+                if (ms < 0L) {
+                    return r("लॉक बंद करने के लिए Settings इस्तेमाल करें।", "To turn the lock off, please use Settings.")
+                }
+                setLock(ms)
+                return r("ऑटो-लॉक: " + lockLabel(ms), "Auto-lock set to " + lockLabel(ms))
+            }
+        }
+        return null
+    }
+
+    // ================= voice in =================
 
     private val recListener = object : RecognitionListener {
         override fun onReadyForSpeech(params: Bundle?) {}
         override fun onBeginningOfSpeech() {}
         override fun onRmsChanged(rmsdB: Float) {
-            wave.level = ((rmsdB + 2f) / 12f).coerceIn(0.05f, 1f)
+            arc.level = ((rmsdB + 2f) / 12f).coerceIn(0.05f, 1f)
         }
         override fun onBufferReceived(buffer: ByteArray?) {}
         override fun onEndOfSpeech() {}
         override fun onError(error: Int) {
             listening = false
             setState(ST_IDLE)
-            val msg: String? = when (error) {
-                SpeechRecognizer.ERROR_NO_MATCH, SpeechRecognizer.ERROR_SPEECH_TIMEOUT,
-                SpeechRecognizer.ERROR_RECOGNIZER_BUSY, SpeechRecognizer.ERROR_CLIENT -> null
-                SpeechRecognizer.ERROR_INSUFFICIENT_PERMISSIONS -> "Mic की अनुमति दें"
-                SpeechRecognizer.ERROR_NETWORK, SpeechRecognizer.ERROR_NETWORK_TIMEOUT -> "Internet चाहिए"
-                else -> "Voice error $error"
+            when (error) {
+                SpeechRecognizer.ERROR_NO_MATCH, SpeechRecognizer.ERROR_SPEECH_TIMEOUT -> {
+                    idleTimeouts++
+                    if (idleTimeouts < 3) {
+                        restartListeningSoon()
+                    } else if (prefs.getBoolean("conv", false)) {
+                        toast("Continuous voice रुक गया")
+                    }
+                }
+                SpeechRecognizer.ERROR_RECOGNIZER_BUSY, SpeechRecognizer.ERROR_CLIENT -> {}
+                SpeechRecognizer.ERROR_INSUFFICIENT_PERMISSIONS -> toast("Mic की अनुमति दें")
+                SpeechRecognizer.ERROR_NETWORK, SpeechRecognizer.ERROR_NETWORK_TIMEOUT -> toast("Voice के लिए internet चाहिए")
+                else -> toast("Voice error " + error)
             }
-            if (msg != null) toast(msg)
         }
         override fun onResults(results: Bundle?) {
             listening = false
+            idleTimeouts = 0
             val list = results?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION)
             val text = if (list != null && list.isNotEmpty()) list[0] else ""
             if (text.isBlank()) setState(ST_IDLE) else submit(text, true)
@@ -939,22 +1591,31 @@ class MainActivity : Activity() {
         override fun onEvent(eventType: Int, params: Bundle?) {}
     }
 
+    private fun restartListeningSoon() {
+        if (!prefs.getBoolean("conv", false)) return
+        window.decorView.postDelayed({
+            if (resumed && unlocked && panel == PANEL_NONE && state == ST_IDLE && !listening && !sendBusy) toggleVoice()
+        }, 800)
+    }
+
     private fun toggleVoice() {
-        if (sendBusy) return
+        if (sendBusy || panel != PANEL_NONE) return
         if (listening) {
             recognizer?.stopListening()
             return
         }
         if (checkSelfPermission(Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED) {
+            skipNextLock = true
             requestPermissions(arrayOf(Manifest.permission.RECORD_AUDIO), REQ_MIC)
             return
         }
         if (!SpeechRecognizer.isRecognitionAvailable(this)) {
-            toast("Speech recognition उपलब्ध नहीं")
+            toast("इस फ़ोन में speech recognition नहीं मिला")
             return
         }
         stopSpeaking()
         hideKeyboard()
+        mood = 0
         if (recognizer == null) {
             recognizer = SpeechRecognizer.createSpeechRecognizer(this)
             recognizer!!.setRecognitionListener(recListener)
@@ -971,8 +1632,40 @@ class MainActivity : Activity() {
 
     override fun onRequestPermissionsResult(requestCode: Int, permissions: Array<out String>, grantResults: IntArray) {
         super.onRequestPermissionsResult(requestCode, permissions, grantResults)
-        if (requestCode == REQ_MIC && grantResults.isNotEmpty() && grantResults[0] == PackageManager.PERMISSION_GRANTED) {
-            toggleVoice()
+        if (requestCode == REQ_MIC) {
+            if (grantResults.isNotEmpty() && grantResults[0] == PackageManager.PERMISSION_GRANTED) {
+                toggleVoice()
+            } else {
+                toast("Mic की अनुमति चाहिए")
+            }
+        }
+    }
+
+    // ================= voice out =================
+
+    private fun voiceList(hindi: Boolean): List<Voice> {
+        val engine = tts
+        if (engine == null || !ttsReady) return emptyList()
+        val lang = if (hindi) "hi" else "en"
+        return try {
+            engine.voices.filter { it.locale.language == lang }.sortedBy { it.name }.take(6)
+        } catch (e: Exception) {
+            emptyList()
+        }
+    }
+
+    private fun applyVoice(engine: TextToSpeech, hindi: Boolean) {
+        engine.setLanguage(if (hindi) Locale("hi", "IN") else Locale("en", "IN"))
+        engine.setPitch(prefs.getFloat("tts_pitch", 0.85f))
+        engine.setSpeechRate(prefs.getFloat("tts_rate", 0.92f))
+        val wanted = prefs.getString(if (hindi) "voice_hi" else "voice_en", null)
+        if (wanted != null) {
+            val v = try {
+                engine.voices.firstOrNull { it.name == wanted }
+            } catch (e: Exception) {
+                null
+            }
+            if (v != null) engine.setVoice(v)
         }
     }
 
@@ -999,25 +1692,20 @@ class MainActivity : Activity() {
             setState(ST_IDLE)
             return
         }
-        val chunks = chunkText(text)
+        val chunks = chunkText(text.replace("•", ", "))
         if (chunks.isEmpty()) {
             setState(ST_IDLE)
             return
         }
         val hindi = text.any { it in '\u0900'..'\u097F' }
-        engine.setLanguage(if (hindi) Locale("hi", "IN") else Locale("en", "IN"))
-        engine.setPitch(0.85f)
-        engine.setSpeechRate(0.92f)
-
+        applyVoice(engine, hindi)
         engine.setOnUtteranceProgressListener(object : UtteranceProgressListener() {
             override fun onStart(utteranceId: String?) {}
             override fun onDone(utteranceId: String?) {
                 if (utteranceId == "last") {
                     runOnUiThread {
                         setState(ST_IDLE)
-                        if (continuousMode && !isGuestMode) {
-                            toggleVoice()
-                        }
+                        restartListeningSoon()
                     }
                 }
             }
@@ -1027,48 +1715,13 @@ class MainActivity : Activity() {
         })
         setState(ST_SPEAK)
         for (i in chunks.indices) {
-            val id = if (i == chunks.size - 1) "last" else "c$i"
+            val id = if (i == chunks.size - 1) "last" else "c" + i
             val mode = if (i == 0) TextToSpeech.QUEUE_FLUSH else TextToSpeech.QUEUE_ADD
             engine.speak(chunks[i], mode, null, id)
         }
     }
 
-    // ---------- Gemini ----------
-
-    private fun nowString(): String {
-        val sdf = SimpleDateFormat("EEEE, d MMMM yyyy, h:mm a", Locale("en", "IN"))
-        return sdf.format(Date())
-    }
-
-    private fun buildSystemPrompt(): String {
-        val timeLine = "Current real date and time is: ${nowString()}. You always know the exact current time and date. Never say you don't know the time. Never tell the user to check their phone."
-        return if (isGuestMode) {
-            """
-            You are VICKY in Guest Mode. You are helping a temporary guest.
-            $timeLine
-            Rules:
-            - Reply in the same language the user is using.
-            - Answer only general questions.
-            - NEVER reveal any personal information, past conversations, opinions, habits or secrets about the owner.
-            - If the guest asks about the owner, past chats, what the owner thinks, or private data, politely refuse in the guest's language.
-            - Keep answers short and helpful.
-            - No markdown.
-            """.trimIndent()
-        } else {
-            """
-            You are VICKY, a personal AI voice assistant. You are calm, disciplined, precise and confident like a professional system.
-            $timeLine
-            Language rule: always reply in the language the user wrote or spoke. Hindi in Devanagari gets Hindi in Devanagari. English gets English. Hinglish gets natural Hinglish.
-            Important:
-            - Always answer every question directly. Never refuse, never say "I don't have permission", never say "look at your phone".
-            - For time and date questions, give the exact current time from the system message above.
-            - Do not greet unless the user greets first.
-            - Reply in plain text only. No markdown, no asterisks, no tables.
-            - If the message starts with [VOICE], give a short 2-3 sentence answer first.
-            - Never ask for or repeat the user's API key or passwords.
-            """.trimIndent()
-        }
-    }
+    // ================= Gemini =================
 
     private fun friendly(e: Exception): String {
         if (e is ApiError) {
@@ -1078,10 +1731,10 @@ class MainActivity : Activity() {
                 e.body
             }
             return when (e.code) {
-                429 -> "Error 429: quota/limit पूरी हो गई।"
+                429 -> "Error 429: quota/limit पूरी हो गई। थोड़ी देर रुकें या Settings में दूसरा मॉडल चुनें।"
+                503 -> "Error 503: मॉडल अभी व्यस्त है। थोड़ी देर बाद try करें या दूसरा मॉडल चुनें।"
                 404 -> "Error 404: मॉडल नहीं मिला। Settings में मॉडल बदलें।"
-                503 -> "Error 503: मॉडल अभी व्यस्त है। थोड़ी देर बाद try करें या Settings में दूसरा मॉडल चुनें।"
-                else -> "Error ${e.code}: ${m.take(200)}"
+                else -> "Error " + e.code + ": " + m.take(200)
             }
         }
         return e.message ?: e.toString()
@@ -1089,46 +1742,52 @@ class MainActivity : Activity() {
 
     private fun askGemini(apiKey: String): String {
         val model = prefs.getString("model", DEFAULT_MODEL) ?: DEFAULT_MODEL
-        val search = prefs.getBoolean("search", false) && !isGuestMode
+        val search = prefs.getBoolean("search", false)
         return try {
             callApi(apiKey, model, search)
         } catch (e: ApiError) {
             if (e.code == 429 && search) {
                 prefs.edit().putBoolean("search", false).apply()
-                runOnUiThread { toast("Google Search बंद कर दिया") }
+                runOnUiThread { toast("इस key पर Google Search नहीं चल रहा, बंद कर दिया") }
                 callApi(apiKey, model, false)
-            } else throw e
+            } else {
+                throw e
+            }
         }
     }
 
     private fun callApi(apiKey: String, model: String, search: Boolean): String {
-        var h: List<Pair<Boolean, String>> = history.takeLast(12)
+        var h: List<Pair<Boolean, String>> = history.takeLast(20)
         if (h.isNotEmpty() && !h[0].first) h = h.drop(1)
 
         val reqSteps = JSONArray()
         for (m in h) {
             val step = JSONObject()
             step.put("type", if (m.first) "user_input" else "model_output")
-            step.put("content", JSONArray().put(JSONObject().put("type", "text").put("text", m.second)))
+            step.put(
+                "content",
+                JSONArray().put(JSONObject().put("type", "text").put("text", m.second))
+            )
             reqSteps.put(step)
         }
 
         val body = JSONObject()
         body.put("model", model)
         body.put("input", reqSteps)
-        body.put("system_instruction", buildSystemPrompt())
+        body.put("system_instruction", (if (guest) GUEST_PROMPT else OWNER_PROMPT) + "\n" + nowContext())
         if (search) {
             body.put("tools", JSONArray().put(JSONObject().put("type", "google_search")))
         }
-        body.put("generation_config", JSONObject()
-            .put("max_output_tokens", 2048)
-            .put("thinking_level", "low"))
+        body.put(
+            "generation_config",
+            JSONObject().put("max_output_tokens", 65536).put("thinking_level", "low")
+        )
 
         val conn = URL("https://generativelanguage.googleapis.com/v1beta/interactions")
             .openConnection() as HttpURLConnection
         conn.requestMethod = "POST"
-        conn.connectTimeout = 20000
-        conn.readTimeout = 60000
+        conn.connectTimeout = 30000
+        conn.readTimeout = 180000
         conn.setRequestProperty("Content-Type", "application/json")
         conn.setRequestProperty("x-goog-api-key", apiKey)
         conn.doOutput = true
@@ -1139,14 +1798,7 @@ class MainActivity : Activity() {
         val text = stream?.bufferedReader(Charsets.UTF_8)?.use { it.readText() } ?: ""
         if (code !in 200..299) throw ApiError(code, text)
 
-        return parseReply(text)
-    }
-
-    private fun parseReply(json: String): String {
-        val root = JSONObject(json)
-        val outputText = root.optString("output_text", "").trim()
-        if (outputText.isNotEmpty()) return outputText
-
+        val root = JSONObject(text)
         val parts = ArrayList<String>()
         val respSteps = root.optJSONArray("steps")
         if (respSteps != null) {
@@ -1164,21 +1816,12 @@ class MainActivity : Activity() {
             }
         }
         if (parts.isEmpty()) {
-            val outputs = root.optJSONArray("outputs")
-            if (outputs != null) {
-                for (i in 0 until outputs.length()) {
-                    val o = outputs.getJSONObject(i)
-                    if (o.optString("type") == "text") {
-                        val t = o.optString("text").trim()
-                        if (t.isNotEmpty()) parts.add(t)
-                    }
-                }
-            }
+            return "(no reply, status: " + root.optString("status") + ")"
         }
-        return if (parts.isEmpty()) "(no reply)" else parts.joinToString("\n\n")
+        return parts.joinToString("\n\n")
     }
 
-    // ---------- key storage ----------
+    // ================= storage =================
 
     private fun secretKey(): SecretKey {
         val ks = KeyStore.getInstance("AndroidKeyStore")
@@ -1187,7 +1830,10 @@ class MainActivity : Activity() {
         if (existing is SecretKey) return existing
         val gen = KeyGenerator.getInstance(KeyProperties.KEY_ALGORITHM_AES, "AndroidKeyStore")
         gen.init(
-            KeyGenParameterSpec.Builder(KEY_ALIAS, KeyProperties.PURPOSE_ENCRYPT or KeyProperties.PURPOSE_DECRYPT)
+            KeyGenParameterSpec.Builder(
+                KEY_ALIAS,
+                KeyProperties.PURPOSE_ENCRYPT or KeyProperties.PURPOSE_DECRYPT
+            )
                 .setBlockModes(KeyProperties.BLOCK_MODE_GCM)
                 .setEncryptionPaddings(KeyProperties.ENCRYPTION_PADDING_NONE)
                 .setKeySize(256)
@@ -1196,15 +1842,14 @@ class MainActivity : Activity() {
         return gen.generateKey()
     }
 
-    private fun saveKey(plain: String) {
+    private fun encrypt(plain: String): String {
         val c = Cipher.getInstance("AES/GCM/NoPadding")
         c.init(Cipher.ENCRYPT_MODE, secretKey())
         val enc = c.iv + c.doFinal(plain.toByteArray(Charsets.UTF_8))
-        prefs.edit().putString("k", Base64.encodeToString(enc, Base64.NO_WRAP)).apply()
+        return Base64.encodeToString(enc, Base64.NO_WRAP)
     }
 
-    private fun loadKey(): String? {
-        val s = prefs.getString("k", null) ?: return null
+    private fun decrypt(s: String): String? {
         return try {
             val b = Base64.decode(s, Base64.NO_WRAP)
             val c = Cipher.getInstance("AES/GCM/NoPadding")
@@ -1212,6 +1857,36 @@ class MainActivity : Activity() {
             String(c.doFinal(b, 12, b.size - 12), Charsets.UTF_8)
         } catch (e: Exception) {
             null
+        }
+    }
+
+    private fun loadKey(): String? {
+        val s = prefs.getString("k", null) ?: return null
+        return decrypt(s)
+    }
+
+    private fun loadHist() {
+        hist.clear()
+        val s = prefs.getString("hist", null) ?: return
+        val plain = decrypt(s) ?: return
+        try {
+            val arr = JSONArray(plain)
+            for (i in 0 until arr.length()) {
+                val o = arr.getJSONObject(i)
+                hist.add(HistEntry(o.optLong("t"), o.optString("q"), o.optString("a")))
+            }
+        } catch (e: Exception) {
+        }
+    }
+
+    private fun saveHist() {
+        val arr = JSONArray()
+        for (e in hist) {
+            arr.put(JSONObject().put("t", e.ts).put("q", e.q).put("a", e.a))
+        }
+        try {
+            prefs.edit().putString("hist", encrypt(arr.toString())).apply()
+        } catch (e: Exception) {
         }
     }
 }
