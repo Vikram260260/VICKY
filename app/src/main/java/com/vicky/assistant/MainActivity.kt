@@ -503,4 +503,594 @@ class MainActivity : Activity() {
         val sp = LinearLayout(this)
         sp.orientation = LinearLayout.VERTICAL
         sp.setPadding(dp(18), dp(24), dp(18), dp(24))
-        sp.addView(label("SYSTEM CO
+        sp.addView(label("SYSTEM CONFIG", 18f, C_CYAN, true))
+        sp.addView(label("GEMINI API KEY", 11f, C_CYAN_DIM, false), LinearLayout.LayoutParams(wc, wc).apply { topMargin = dp(18) })
+        keyInput = EditText(this)
+        keyInput.hint = "Paste API key"
+        keyInput.setHintTextColor(C_CYAN_DIM)
+        keyInput.setTextColor(C_TEXT)
+        keyInput.background = box(Color.argb(204, 2, 8, 19), C_BORDER, 12)
+        keyInput.setPadding(dp(12), dp(10), dp(12), dp(10))
+        keyInput.inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_PASSWORD
+        sp.addView(keyInput, LinearLayout.LayoutParams(mp, wc).apply { topMargin = dp(6) })
+        keyStatus = label("", 11f, C_GREEN, false)
+        sp.addView(keyStatus, LinearLayout.LayoutParams(wc, wc).apply { topMargin = dp(6) })
+        val keyRow = LinearLayout(this)
+        keyRow.orientation = LinearLayout.HORIZONTAL
+        val saveKeyBtn = hudButton("SAVE KEY", true, C_CYAN)
+        saveKeyBtn.setOnClickListener { onSaveKey() }
+        val delKeyBtn = hudButton("DELETE KEY", false, C_RED)
+        delKeyBtn.setOnClickListener { onDeleteKey() }
+        keyRow.addView(saveKeyBtn)
+        keyRow.addView(delKeyBtn, LinearLayout.LayoutParams(wc, wc).apply { leftMargin = dp(10) })
+        sp.addView(keyRow, LinearLayout.LayoutParams(wc, wc).apply { topMargin = dp(10) })
+
+        sp.addView(label("MODEL", 11f, C_CYAN_DIM, false), LinearLayout.LayoutParams(wc, wc).apply { topMargin = dp(22) })
+        modelInput = EditText(this)
+        modelInput.setTextColor(C_TEXT)
+        modelInput.background = box(Color.argb(204, 2, 8, 19), C_BORDER, 12)
+        modelInput.setPadding(dp(12), dp(10), dp(12), dp(10))
+        modelInput.inputType = InputType.TYPE_CLASS_TEXT
+        sp.addView(modelInput, LinearLayout.LayoutParams(mp, wc).apply { topMargin = dp(6) })
+
+        searchSwitch = Switch(this)
+        searchSwitch.text = "Google Search (paid key चाहिए)"
+        searchSwitch.setTextColor(C_TEXT)
+        sp.addView(searchSwitch, LinearLayout.LayoutParams(mp, wc).apply { topMargin = dp(18) })
+
+        val doneBtn = hudButton("DONE", true, C_CYAN)
+        doneBtn.setOnClickListener { closeSettings() }
+        sp.addView(doneBtn, LinearLayout.LayoutParams(wc, wc).apply { topMargin = dp(24) })
+        sp.addView(
+            label("Settings सिर्फ़ फ़ोन के PIN / फ़िंगरप्रिंट से खुलती हैं।", 10f, C_CYAN_DIM, false),
+            LinearLayout.LayoutParams(wc, wc).apply { topMargin = dp(14) }
+        )
+        settingsPanel.addView(sp, ViewGroup.LayoutParams(mp, wc))
+        rootFrame.addView(settingsPanel, FrameLayout.LayoutParams(mp, mp))
+
+        // ----- lock overlay -----
+        lockOverlay = LinearLayout(this)
+        lockOverlay.orientation = LinearLayout.VERTICAL
+        lockOverlay.gravity = Gravity.CENTER
+        lockOverlay.setBackgroundColor(C_BG)
+        lockOverlay.isClickable = true
+        val lockTitle = label("V.I.C.K.Y.", 28f, C_CYAN, true)
+        lockTitle.letterSpacing = 0.2f
+        lockTitle.setShadowLayer(16f, 0f, 0f, C_CYAN)
+        lockOverlay.addView(lockTitle)
+        lockOverlay.addView(label("LOCKED", 12f, C_CYAN_DIM, false), LinearLayout.LayoutParams(wc, wc).apply { topMargin = dp(6) })
+        val unlockBtn = hudButton("UNLOCK", true, C_CYAN)
+        unlockBtn.setOnClickListener { if (!authInProgress) authenticate(REQ_UNLOCK) }
+        lockOverlay.addView(unlockBtn, LinearLayout.LayoutParams(wc, wc).apply { topMargin = dp(26) })
+        rootFrame.addView(lockOverlay, FrameLayout.LayoutParams(mp, mp))
+
+        return rootFrame
+    }
+
+    // ---------- lock / settings ----------
+
+    private fun authenticate(req: Int) {
+        val km = getSystemService(Context.KEYGUARD_SERVICE) as KeyguardManager
+        if (!km.isDeviceSecure) {
+            if (req == REQ_UNLOCK) toast("फ़ोन में PIN/फ़िंगरप्रिंट लगाएँ, वरना VICKY लॉक नहीं होगा")
+            onAuthOk(req)
+            return
+        }
+        val i = km.createConfirmDeviceCredentialIntent("VICKY", "पहचान की पुष्टि करें")
+        if (i == null) {
+            onAuthOk(req)
+            return
+        }
+        authInProgress = true
+        startActivityForResult(i, req)
+    }
+
+    override fun onActivityResult(requestCode: Int, resultCode: Int, data: Intent?) {
+        super.onActivityResult(requestCode, resultCode, data)
+        authInProgress = false
+        if (requestCode == REQ_UNLOCK || requestCode == REQ_SETTINGS) {
+            if (resultCode == RESULT_OK) {
+                pausedAt = System.currentTimeMillis()
+                onAuthOk(requestCode)
+            }
+        }
+    }
+
+    private fun onAuthOk(req: Int) {
+        if (req == REQ_UNLOCK) {
+            unlocked = true
+            pausedAt = System.currentTimeMillis()
+            lockOverlay.visibility = View.GONE
+            if (loadKey() == null) showSettings()
+        } else if (req == REQ_SETTINGS) {
+            showSettings()
+        }
+    }
+
+    private fun openSettings() {
+        if (loadKey() == null) showSettings() else authenticate(REQ_SETTINGS)
+    }
+
+    private fun showSettings() {
+        modelInput.setText(prefs.getString("model", DEFAULT_MODEL))
+        searchSwitch.isChecked = prefs.getBoolean("search", false)
+        refreshKeyStatus()
+        settingsPanel.visibility = View.VISIBLE
+    }
+
+    private fun closeSettings() {
+        if (loadKey() == null) {
+            toast("पहले API key सेव करें")
+            return
+        }
+        var m = modelInput.text.toString().trim()
+        if (m.isEmpty()) m = DEFAULT_MODEL
+        prefs.edit().putString("model", m).putBoolean("search", searchSwitch.isChecked).apply()
+        settingsPanel.visibility = View.GONE
+    }
+
+    private fun refreshKeyStatus() {
+        val k = loadKey()
+        keyStatus.text = if (k == null) "KEY: NOT SET" else "KEY: ••••" + k.takeLast(4)
+    }
+
+    private fun onSaveKey() {
+        val k = keyInput.text.toString().trim()
+        if (k.length < 20) {
+            toast("key पूरी चिपकाएँ")
+            return
+        }
+        try {
+            saveKey(k)
+        } catch (e: Exception) {
+            toast("सेव नहीं हुई: " + e.message)
+            return
+        }
+        keyInput.setText("")
+        refreshKeyStatus()
+        toast("Key सेव हो गई")
+    }
+
+    private fun onDeleteKey() {
+        prefs.edit().remove("k").apply()
+        refreshKeyStatus()
+        toast("Key मिटा दी गई")
+    }
+
+    private fun toggleLang() {
+        langTag = if (langTag == "hi-IN") "en-IN" else "hi-IN"
+        prefs.edit().putString("lang", langTag).apply()
+        langBtn.text = if (langTag == "hi-IN") "HI" else "EN"
+    }
+
+    private fun hideKeyboard() {
+        val imm = getSystemService(Context.INPUT_METHOD_SERVICE) as InputMethodManager
+        imm.hideSoftInputFromWindow(input.windowToken, 0)
+        input.clearFocus()
+        mainLayout.requestFocus()
+    }
+
+    // ---------- state ----------
+
+    private fun setState(s: Int) {
+        state = s
+        arc.state = s
+        when (s) {
+            ST_LISTEN -> {
+                statusPill.text = "LISTENING"
+                statusPill.setTextColor(C_GREEN)
+                micBtn.text = "STOP LISTENING"
+                wave.level = 0.2f
+            }
+            ST_THINK -> {
+                statusPill.text = "PROCESSING"
+                statusPill.setTextColor(C_AMBER)
+                micBtn.text = "ACTIVATE VOICE"
+                wave.level = 0.3f
+            }
+            ST_SPEAK -> {
+                statusPill.text = "SPEAKING"
+                statusPill.setTextColor(C_CYAN)
+                micBtn.text = "ACTIVATE VOICE"
+                wave.level = 0.7f
+            }
+            else -> {
+                statusPill.text = "ONLINE • STANDBY"
+                statusPill.setTextColor(C_CYAN)
+                micBtn.text = "ACTIVATE VOICE"
+                wave.level = 0.05f
+            }
+        }
+    }
+
+    private fun stopEverything() {
+        recognizer?.cancel()
+        listening = false
+        tts?.stop()
+        if (sendBusy) setState(ST_THINK) else setState(ST_IDLE)
+    }
+
+    private fun stopSpeaking() {
+        tts?.stop()
+        if (state == ST_SPEAK) setState(ST_IDLE)
+    }
+
+    // ---------- chat ----------
+
+    private fun addBubble(text: String, isUser: Boolean): TextView {
+        val wrap = LinearLayout(this)
+        wrap.orientation = LinearLayout.VERTICAL
+        val tag = label(if (isUser) "YOU" else "VICKY // AI", 9f, C_CYAN_DIM, false)
+        val bubble = TextView(this)
+        bubble.text = text
+        bubble.textSize = 15f
+        bubble.setTextColor(C_TEXT)
+        bubble.setTextIsSelectable(true)
+        bubble.setPadding(dp(12), dp(8), dp(12), dp(8))
+        bubble.background = if (isUser) box(C_USER_BG, C_USER_BORDER, 16) else box(C_AI_BG, C_AI_BORDER, 16)
+        val side = if (isUser) Gravity.END else Gravity.START
+        wrap.addView(tag, LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
+            gravity = side
+            bottomMargin = dp(2)
+        })
+        wrap.addView(bubble, LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
+            gravity = side
+        })
+        chatBox.addView(wrap, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
+            topMargin = dp(6)
+        })
+        scroll.post { scroll.fullScroll(View.FOCUS_DOWN) }
+        return bubble
+    }
+
+    private fun clearChat() {
+        if (sendBusy) return
+        chatBox.removeAllViews()
+        history.clear()
+    }
+
+    private fun sendTyped() {
+        val t = input.text.toString()
+        if (t.isBlank()) return
+        input.setText("")
+        submit(t, false)
+    }
+
+    private fun clean(s: String): String {
+        var t = s.replace("**", "").replace("__", "").replace("`", "")
+        t = t.replace(Regex("(?m)^\\s*[*-]\\s+"), "• ")
+        t = t.replace(Regex("(?m)^#+\\s*"), "")
+        return t.trim()
+    }
+
+    private fun submit(text: String, fromVoice: Boolean) {
+        val q = text.trim()
+        if (q.isEmpty() || sendBusy) return
+        val key = loadKey()
+        if (key == null) {
+            showSettings()
+            return
+        }
+        stopSpeaking()
+        addBubble(q, true)
+        history.add(Pair(true, if (fromVoice) "[VOICE] " + q else q))
+        val waiting = addBubble("…", false)
+        sendBusy = true
+        setState(ST_THINK)
+        Thread {
+            var failed = false
+            val reply = try {
+                askGemini(key)
+            } catch (e: Exception) {
+                failed = true
+                "⚠️ " + friendly(e)
+            }
+            runOnUiThread {
+                val shown = clean(reply)
+                waiting.text = shown
+                if (failed) {
+                    history.removeAt(history.size - 1)
+                } else {
+                    history.add(Pair(false, reply))
+                }
+                sendBusy = false
+                scroll.post { scroll.fullScroll(View.FOCUS_DOWN) }
+                if (!failed && fromVoice) speak(shown) else setState(ST_IDLE)
+            }
+        }.start()
+    }
+
+    // ---------- voice in ----------
+
+    private val recListener = object : RecognitionListener {
+        override fun onReadyForSpeech(params: Bundle?) {}
+        override fun onBeginningOfSpeech() {}
+        override fun onRmsChanged(rmsdB: Float) {
+            wave.level = ((rmsdB + 2f) / 12f).coerceIn(0.05f, 1f)
+        }
+        override fun onBufferReceived(buffer: ByteArray?) {}
+        override fun onEndOfSpeech() {}
+        override fun onError(error: Int) {
+            listening = false
+            setState(ST_IDLE)
+            val msg: String? = when (error) {
+                SpeechRecognizer.ERROR_NO_MATCH, SpeechRecognizer.ERROR_SPEECH_TIMEOUT -> null
+                SpeechRecognizer.ERROR_RECOGNIZER_BUSY -> null
+                SpeechRecognizer.ERROR_CLIENT -> null
+                SpeechRecognizer.ERROR_INSUFFICIENT_PERMISSIONS -> "Mic की अनुमति दें"
+                SpeechRecognizer.ERROR_NETWORK, SpeechRecognizer.ERROR_NETWORK_TIMEOUT -> "Voice के लिए internet चाहिए"
+                else -> "Voice error " + error
+            }
+            if (msg != null) toast(msg)
+        }
+        override fun onResults(results: Bundle?) {
+            listening = false
+            val list = results?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION)
+            val text = if (list != null && list.isNotEmpty()) list[0] else ""
+            if (text.isBlank()) setState(ST_IDLE) else submit(text, true)
+        }
+        override fun onPartialResults(partialResults: Bundle?) {
+            val list = partialResults?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION)
+            if (list != null && list.isNotEmpty()) {
+                statusPill.text = "● " + list[0].takeLast(36)
+            }
+        }
+        override fun onEvent(eventType: Int, params: Bundle?) {}
+    }
+
+    private fun toggleVoice() {
+        if (sendBusy) return
+        if (listening) {
+            recognizer?.stopListening()
+            return
+        }
+        if (checkSelfPermission(Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED) {
+            requestPermissions(arrayOf(Manifest.permission.RECORD_AUDIO), REQ_MIC)
+            return
+        }
+        if (!SpeechRecognizer.isRecognitionAvailable(this)) {
+            toast("इस फ़ोन में speech recognition नहीं मिला")
+            return
+        }
+        stopSpeaking()
+        hideKeyboard()
+        if (recognizer == null) {
+            recognizer = SpeechRecognizer.createSpeechRecognizer(this)
+            recognizer!!.setRecognitionListener(recListener)
+        }
+        val i = Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH)
+        i.putExtra(RecognizerIntent.EXTRA_LANGUAGE_MODEL, RecognizerIntent.LANGUAGE_MODEL_FREE_FORM)
+        i.putExtra(RecognizerIntent.EXTRA_LANGUAGE, langTag)
+        i.putExtra(RecognizerIntent.EXTRA_PARTIAL_RESULTS, true)
+        i.putExtra(RecognizerIntent.EXTRA_MAX_RESULTS, 1)
+        listening = true
+        setState(ST_LISTEN)
+        recognizer!!.startListening(i)
+    }
+
+    override fun onRequestPermissionsResult(requestCode: Int, permissions: Array<out String>, grantResults: IntArray) {
+        super.onRequestPermissionsResult(requestCode, permissions, grantResults)
+        if (requestCode == REQ_MIC) {
+            if (grantResults.isNotEmpty() && grantResults[0] == PackageManager.PERMISSION_GRANTED) {
+                toggleVoice()
+            } else {
+                toast("Mic की अनुमति चाहिए")
+            }
+        }
+    }
+
+    // ---------- voice out ----------
+
+    private fun chunkText(text: String): List<String> {
+        val out = ArrayList<String>()
+        val sb = StringBuilder()
+        for (ch in text) {
+            sb.append(ch)
+            val end = ch == '.' || ch == '।' || ch == '?' || ch == '!' || ch == '\n'
+            if ((end && sb.length > 120) || sb.length > 400) {
+                val part = sb.toString().trim()
+                if (part.isNotEmpty()) out.add(part)
+                sb.setLength(0)
+            }
+        }
+        val rest = sb.toString().trim()
+        if (rest.isNotEmpty()) out.add(rest)
+        return out
+    }
+
+    private fun speak(text: String) {
+        val engine = tts
+        if (engine == null || !ttsReady) {
+            setState(ST_IDLE)
+            return
+        }
+        val chunks = chunkText(text)
+        if (chunks.isEmpty()) {
+            setState(ST_IDLE)
+            return
+        }
+        val hindi = text.any { it in '\u0900'..'\u097F' }
+        engine.setLanguage(if (hindi) Locale("hi", "IN") else Locale("en", "IN"))
+        engine.setOnUtteranceProgressListener(object : UtteranceProgressListener() {
+            override fun onStart(utteranceId: String?) {}
+            override fun onDone(utteranceId: String?) {
+                if (utteranceId == "last") runOnUiThread { setState(ST_IDLE) }
+            }
+            override fun onError(utteranceId: String?) {
+                runOnUiThread { setState(ST_IDLE) }
+            }
+        })
+        setState(ST_SPEAK)
+        for (i in chunks.indices) {
+            val id = if (i == chunks.size - 1) "last" else "c" + i
+            val mode = if (i == 0) TextToSpeech.QUEUE_FLUSH else TextToSpeech.QUEUE_ADD
+            engine.speak(chunks[i], mode, null, id)
+        }
+    }
+
+    // ---------- Gemini ----------
+
+    private fun friendly(e: Exception): String {
+        if (e is ApiError) {
+            val m = try {
+                JSONObject(e.body).getJSONObject("error").optString("message")
+            } catch (x: Exception) {
+                e.body
+            }
+            return when (e.code) {
+                429 -> "Error 429: quota/limit पूरी हो गई। थोड़ी देर बाद फिर भेजें।"
+                404 -> "Error 404: मॉडल नहीं मिला। ⚙ Settings में मॉडल का नाम जाँचें।"
+                else -> "Error " + e.code + ": " + m.take(200)
+            }
+        }
+        return e.message ?: e.toString()
+    }
+
+    private fun askGemini(apiKey: String): String {
+        val model = prefs.getString("model", DEFAULT_MODEL) ?: DEFAULT_MODEL
+        val search = prefs.getBoolean("search", false)
+        return try {
+            callApi(apiKey, model, search)
+        } catch (e: ApiError) {
+            if (e.code == 429 && search) {
+                prefs.edit().putBoolean("search", false).apply()
+                runOnUiThread { toast("इस key पर Google Search नहीं चल रहा, बंद कर दिया") }
+                callApi(apiKey, model, false)
+            } else {
+                throw e
+            }
+        }
+    }
+
+    private fun callApi(apiKey: String, model: String, search: Boolean): String {
+        var h: List<Pair<Boolean, String>> = history.takeLast(20)
+        if (h.isNotEmpty() && !h[0].first) h = h.drop(1)
+
+        val reqSteps = JSONArray()
+        for (m in h) {
+            val step = JSONObject()
+            step.put("type", if (m.first) "user_input" else "model_output")
+            step.put(
+                "content",
+                JSONArray().put(JSONObject().put("type", "text").put("text", m.second))
+            )
+            reqSteps.put(step)
+        }
+
+        val body = JSONObject()
+        body.put("model", model)
+        body.put("input", reqSteps)
+        body.put("system_instruction", SYSTEM_PROMPT)
+        if (search) {
+            body.put("tools", JSONArray().put(JSONObject().put("type", "google_search")))
+        }
+        body.put(
+            "generation_config",
+            JSONObject().put("max_output_tokens", 8192).put("thinking_level", "low")
+        )
+
+        val conn = URL("https://generativelanguage.googleapis.com/v1beta/interactions")
+            .openConnection() as HttpURLConnection
+        conn.requestMethod = "POST"
+        conn.connectTimeout = 30000
+        conn.readTimeout = 180000
+        conn.setRequestProperty("Content-Type", "application/json")
+        conn.setRequestProperty("x-goog-api-key", apiKey)
+        conn.doOutput = true
+        conn.outputStream.use { it.write(body.toString().toByteArray(Charsets.UTF_8)) }
+
+        val code = conn.responseCode
+        val stream = if (code in 200..299) conn.inputStream else conn.errorStream
+        val text = stream?.bufferedReader(Charsets.UTF_8)?.use { it.readText() } ?: ""
+        if (code !in 200..299) throw ApiError(code, text)
+
+        return parseReply(text)
+    }
+
+    /** Robust parsing for Interactions API response */
+    private fun parseReply(json: String): String {
+        val root = JSONObject(json)
+
+        // 1. Convenience field
+        val outputText = root.optString("output_text", "").trim()
+        if (outputText.isNotEmpty()) return outputText
+
+        val parts = ArrayList<String>()
+
+        // 2. steps → model_output
+        val respSteps = root.optJSONArray("steps")
+        if (respSteps != null) {
+            for (i in 0 until respSteps.length()) {
+                val st = respSteps.getJSONObject(i)
+                if (st.optString("type") == "model_output") {
+                    val content = st.optJSONArray("content") ?: continue
+                    val sb = StringBuilder()
+                    for (j in 0 until content.length()) {
+                        val c = content.getJSONObject(j)
+                        if (c.optString("type") == "text") sb.append(c.optString("text"))
+                    }
+                    if (sb.isNotBlank()) parts.add(sb.toString().trim())
+                }
+            }
+        }
+
+        // 3. outputs array (alternative shape)
+        if (parts.isEmpty()) {
+            val outputs = root.optJSONArray("outputs")
+            if (outputs != null) {
+                for (i in 0 until outputs.length()) {
+                    val o = outputs.getJSONObject(i)
+                    if (o.optString("type") == "text") {
+                        val t = o.optString("text").trim()
+                        if (t.isNotEmpty()) parts.add(t)
+                    }
+                }
+            }
+        }
+
+        if (parts.isEmpty()) {
+            return "(no reply, status: " + root.optString("status") + ")"
+        }
+        return parts.joinToString("\n\n")
+    }
+
+    // ---------- key storage ----------
+
+    private fun secretKey(): SecretKey {
+        val ks = KeyStore.getInstance("AndroidKeyStore")
+        ks.load(null)
+        val existing = ks.getKey(KEY_ALIAS, null)
+        if (existing is SecretKey) return existing
+        val gen = KeyGenerator.getInstance(KeyProperties.KEY_ALGORITHM_AES, "AndroidKeyStore")
+        gen.init(
+            KeyGenParameterSpec.Builder(
+                KEY_ALIAS,
+                KeyProperties.PURPOSE_ENCRYPT or KeyProperties.PURPOSE_DECRYPT
+            )
+                .setBlockModes(KeyProperties.BLOCK_MODE_GCM)
+                .setEncryptionPaddings(KeyProperties.ENCRYPTION_PADDING_NONE)
+                .setKeySize(256)
+                .build()
+        )
+        return gen.generateKey()
+    }
+
+    private fun saveKey(plain: String) {
+        val c = Cipher.getInstance("AES/GCM/NoPadding")
+        c.init(Cipher.ENCRYPT_MODE, secretKey())
+        val enc = c.iv + c.doFinal(plain.toByteArray(Charsets.UTF_8))
+        prefs.edit().putString("k", Base64.encodeToString(enc, Base64.NO_WRAP)).apply()
+    }
+
+    private fun loadKey(): String? {
+        val s = prefs.getString("k", null) ?: return null
+        return try {
+            val b = Base64.decode(s, Base64.NO_WRAP)
+            val c = Cipher.getInstance("AES/GCM/NoPadding")
+            c.init(Cipher.DECRYPT_MODE, secretKey(), GCMParameterSpec(128, b.copyOfRange(0, 12)))
+            String(c.doFinal(b, 12, b.size - 12), Charsets.UTF_8)
+        } catch (e: Exception) {
+            null
+        }
+    }
+}
