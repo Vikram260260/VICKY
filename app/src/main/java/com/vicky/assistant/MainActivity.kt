@@ -35,6 +35,7 @@ import android.view.Gravity
 import android.view.MotionEvent
 import android.view.View
 import android.view.ViewGroup
+import android.view.WindowManager
 import android.view.inputmethod.InputMethodManager
 import android.widget.EditText
 import android.widget.FrameLayout
@@ -515,6 +516,7 @@ class MainActivity : Activity() {
         driveEmail = prefs.getString("drive_email", null)
         loadHist()
         applyTheme()
+        window.clearFlags(WindowManager.LayoutParams.FLAG_SECURE)
         setContentView(buildUi())
         tts = TextToSpeech(this) { st -> ttsReady = (st == TextToSpeech.SUCCESS) }
         applyMode()
@@ -527,6 +529,7 @@ class MainActivity : Activity() {
     override fun onResume() {
         super.onResume()
         resumed = true
+        window.clearFlags(WindowManager.LayoutParams.FLAG_SECURE)
         if (authInProgress) return
         if (skipNextLock) {
             skipNextLock = false
@@ -930,7 +933,7 @@ class MainActivity : Activity() {
 
     private fun closeSettings() {
         if (loadKey() == null) {
-            toast("पहले API key सेव करें")
+            toast("Save Gemini API key first")
             return
         }
         val f = customModelField
@@ -1001,24 +1004,24 @@ class MainActivity : Activity() {
         saveB.setOnClickListener {
             val k = keyIn.text.toString().trim()
             if (k.length < 20) {
-                toast("key पूरी चिपकाएँ")
+                toast("Paste a complete API key")
                 return@setOnClickListener
             }
             try {
                 prefs.edit().putString("k", encrypt(k)).apply()
             } catch (e: Exception) {
-                toast("सेव नहीं हुई: " + e.message)
+                toast("Failed to save key: " + e.message)
                 return@setOnClickListener
             }
             keyIn.setText("")
             refreshKey()
-            toast("Key सेव हो गई")
+            toast("API key saved")
         }
         val delB = hudButton("DELETE KEY", false, Pal.red)
         delB.setOnClickListener {
             prefs.edit().remove("k").apply()
             refreshKey()
-            toast("Key मिटा दी गई")
+            toast("API key deleted")
         }
         keyRow.addView(saveB, LinearLayout.LayoutParams(0, wc, 1f))
         keyRow.addView(delB, LinearLayout.LayoutParams(0, wc, 1f).apply { leftMargin = dp(10) })
@@ -1037,7 +1040,7 @@ class MainActivity : Activity() {
         cm.setText(curModel)
         customModelField = cm
         add(cm, 8)
-        add(switchRow("Google Search (paid key चाहिए)", prefs.getBoolean("search", false)) { v ->
+        add(switchRow("Google Search (paid key required)", prefs.getBoolean("search", false)) { v ->
             prefs.edit().putBoolean("search", v).apply()
         }, 14)
 
@@ -1250,11 +1253,11 @@ class MainActivity : Activity() {
     private fun authenticate(req: Int) {
         val km = getSystemService(Context.KEYGUARD_SERVICE) as KeyguardManager
         if (!km.isDeviceSecure) {
-            if (req == REQ_UNLOCK) toast("फ़ोन में PIN/फ़िंगरप्रिंट लगाएँ, वरना VICKY लॉक नहीं होगा")
+            if (req == REQ_UNLOCK) toast("Set device PIN/biometric to lock VICKY")
             onAuthOk(req)
             return
         }
-        val i = km.createConfirmDeviceCredentialIntent("VICKY", "पहचान की पुष्टि करें")
+        val i = km.createConfirmDeviceCredentialIntent("VICKY", "Verify your identity")
         if (i == null) {
             onAuthOk(req)
             return
@@ -1268,10 +1271,7 @@ class MainActivity : Activity() {
         if (requestCode == REQ_DRIVE_SIGNIN) {
             authInProgress = false
             skipNextLock = true
-            if (resultCode != RESULT_OK || guest) {
-                toast("Google Drive साइन-इन रद्द या असफल रहा")
-                return
-            }
+            if (guest) return
             val task = GoogleSignIn.getSignedInAccountFromIntent(data)
             try {
                 val acc = task.getResult(ApiException::class.java)
@@ -1280,7 +1280,12 @@ class MainActivity : Activity() {
                 syncDriveMemory(createIfMissing = true, showFeedback = true)
             } catch (e: ApiException) {
                 setDriveConnectionState(false, null)
-                toast("Drive sign-in error (${e.statusCode}): ${e.message ?: "असफल"}")
+                val code = e.statusCode
+                val msg = e.statusMessage ?: e.message ?: "Unknown error"
+                toast("Google Drive sign-in failed (code $code): $msg")
+            } catch (e: Exception) {
+                setDriveConnectionState(false, null)
+                toast("Google Drive sign-in error: ${e.message ?: "Unknown error"}")
             }
             return
         }
@@ -1290,7 +1295,7 @@ class MainActivity : Activity() {
             if (resultCode == RESULT_OK && !guest) {
                 syncDriveMemory(createIfMissing = true, showFeedback = true)
             } else {
-                toast("Google Drive अनुमति पूरी नहीं हुई")
+                toast("Google Drive permission not granted")
             }
             return
         }
@@ -1356,7 +1361,7 @@ class MainActivity : Activity() {
 
     private fun connectGoogleDrive() {
         if (guest) {
-            toast("Guest Mode में Google Drive कनेक्ट नहीं होगा")
+            toast("Google Drive is disabled in Guest Mode")
             return
         }
         val gso = GoogleSignInOptions.Builder(GoogleSignInOptions.DEFAULT_SIGN_IN)
@@ -1376,11 +1381,11 @@ class MainActivity : Activity() {
     }
 
     private fun acquireDriveToken(): TokenResult {
-        if (guest) return TokenResult.Fail("Guest Mode सक्रिय है")
+        if (guest) return TokenResult.Fail("Guest Mode active")
         val account = GoogleSignIn.getLastSignedInAccount(this)
-            ?: return TokenResult.Fail("कोई Google अकाउंट साइन-इन नहीं मिला")
+            ?: return TokenResult.Fail("No signed-in Google account")
         val androidAccount = account.account
-            ?: return TokenResult.Fail("Google अकाउंट विवरण नहीं मिला")
+            ?: return TokenResult.Fail("Google account details missing")
         return try {
             val token = GoogleAuthUtil.getToken(
                 this,
@@ -1388,7 +1393,7 @@ class MainActivity : Activity() {
                 "oauth2:https://www.googleapis.com/auth/drive.file"
             )
             if (token.isNullOrBlank()) {
-                TokenResult.Fail("Google Drive एक्सेस टोकन खाली आया")
+                TokenResult.Fail("Empty Drive access token")
             } else {
                 TokenResult.Ok(token, account.email)
             }
@@ -1397,7 +1402,7 @@ class MainActivity : Activity() {
             if (intent != null) {
                 TokenResult.NeedConsent(intent)
             } else {
-                TokenResult.Fail("Google Drive अनुमति आवश्यक है")
+                TokenResult.Fail("Google Drive permission required")
             }
         } catch (e: Exception) {
             TokenResult.Fail(e.message ?: e.javaClass.simpleName)
@@ -1442,7 +1447,7 @@ class MainActivity : Activity() {
         val bodyText = (if (code in 200..299) conn.inputStream else conn.errorStream)
             ?.bufferedReader(Charsets.UTF_8)?.use { it.readText() } ?: ""
         if (code !in 200..299) {
-            return Pair(null, "Drive खोज विफल (HTTP $code): ${bodyText.take(120)}")
+            return Pair(null, "Drive lookup failed (HTTP $code): ${bodyText.take(120)}")
         }
         val files = JSONObject(bodyText).optJSONArray("files")
         val id = if (files != null && files.length() > 0) files.getJSONObject(0).optString("id", null) else null
@@ -1484,7 +1489,7 @@ class MainActivity : Activity() {
         } else {
             ""
         }
-        return if (code in 200..299) null else "Drive अपलोड विफल (HTTP $code): ${errText.take(120)}"
+        return if (code in 200..299) null else "Drive upload failed (HTTP $code): ${errText.take(120)}"
     }
 
     private fun syncDriveMemory(createIfMissing: Boolean, showFeedback: Boolean) {
@@ -1501,7 +1506,7 @@ class MainActivity : Activity() {
                 is TokenResult.Fail -> {
                     setDriveConnectionState(false, null)
                     if (showFeedback) {
-                        runOnUiThread { toast("Drive कनेक्ट नहीं हो सका: ${tok.reason}") }
+                        runOnUiThread { toast("Google Drive sync failed: ${tok.reason}") }
                     }
                 }
                 is TokenResult.Ok -> {
@@ -1523,17 +1528,17 @@ class MainActivity : Activity() {
                             parseMemoryJson(txt)
                             runOnUiThread {
                                 refreshDriveUi()
-                                if (showFeedback) toast("Drive से $DRIVE_FILE_NAME लोड हो गई (${longTermMemories.size} यादें)")
+                                if (showFeedback) toast("Loaded $DRIVE_FILE_NAME from Drive (${longTermMemories.size} memories)")
                             }
                         } else if (showFeedback) {
-                            runOnUiThread { toast("Drive फ़ाइल पढ़ी नहीं जा सकी (HTTP $code)") }
+                            runOnUiThread { toast("Failed to read Drive file (HTTP $code)") }
                         }
                     } else if (createIfMissing) {
                         val upErr = uploadDriveMemory(tok.token, null)
                         runOnUiThread {
                             refreshDriveUi()
                             if (showFeedback) {
-                                if (upErr == null) toast("Google Drive में $DRIVE_FILE_NAME बन गई")
+                                if (upErr == null) toast("Created $DRIVE_FILE_NAME on Google Drive")
                                 else toast(upErr)
                             }
                         }
@@ -1568,7 +1573,7 @@ class MainActivity : Activity() {
                 is TokenResult.Fail -> {
                     setDriveConnectionState(false, null)
                     if (showFeedback) {
-                        runOnUiThread { toast("Drive सेव नहीं हो सका: ${tok.reason}") }
+                        runOnUiThread { toast("Google Drive save failed: ${tok.reason}") }
                     }
                 }
                 is TokenResult.Ok -> {
@@ -1582,7 +1587,7 @@ class MainActivity : Activity() {
                     runOnUiThread {
                         refreshDriveUi()
                         if (showFeedback) {
-                            if (upErr == null) toast("Drive में सेव हो गया: $cleanNote")
+                            if (upErr == null) toast("Saved to Drive: $cleanNote")
                             else toast(upErr)
                         }
                     }
@@ -1933,12 +1938,12 @@ class MainActivity : Activity() {
                     if (idleTimeouts < 3) {
                         restartListeningSoon()
                     } else if (prefs.getBoolean("conv", false)) {
-                        toast("Continuous voice रुक गया")
+                        toast("Continuous voice stopped")
                     }
                 }
                 SpeechRecognizer.ERROR_RECOGNIZER_BUSY, SpeechRecognizer.ERROR_CLIENT -> {}
-                SpeechRecognizer.ERROR_INSUFFICIENT_PERMISSIONS -> toast("Mic की अनुमति दें")
-                SpeechRecognizer.ERROR_NETWORK, SpeechRecognizer.ERROR_NETWORK_TIMEOUT -> toast("Voice के लिए internet चाहिए")
+                SpeechRecognizer.ERROR_INSUFFICIENT_PERMISSIONS -> toast("Grant microphone permission")
+                SpeechRecognizer.ERROR_NETWORK, SpeechRecognizer.ERROR_NETWORK_TIMEOUT -> toast("Internet required for voice")
                 else -> toast("Voice error " + error)
             }
         }
@@ -1977,7 +1982,7 @@ class MainActivity : Activity() {
             return
         }
         if (!SpeechRecognizer.isRecognitionAvailable(this)) {
-            toast("इस फ़ोन में speech recognition नहीं मिला")
+            toast("Speech recognition not available on this device")
             return
         }
         stopSpeaking()
@@ -2003,7 +2008,7 @@ class MainActivity : Activity() {
             if (grantResults.isNotEmpty() && grantResults[0] == PackageManager.PERMISSION_GRANTED) {
                 toggleVoice()
             } else {
-                toast("Mic की अनुमति चाहिए")
+                toast("Microphone permission required")
             }
         }
     }
@@ -2098,9 +2103,9 @@ class MainActivity : Activity() {
                 e.body
             }
             return when (e.code) {
-                429 -> "Error 429: quota/limit पूरी हो गई। थोड़ी देर रुकें या Settings में दूसरा मॉडल चुनें।"
-                503 -> "Error 503: मॉडल अभी व्यस्त है। थोड़ी देर बाद try करें या दूसरा मॉडल चुनें।"
-                404 -> "Error 404: मॉडल नहीं मिला। Settings में मॉडल बदलें।"
+                429 -> "Error 429: quota/rate limit reached. Wait a moment or select another model in Settings."
+                503 -> "Error 503: model is currently busy. Retry shortly or switch model in Settings."
+                404 -> "Error 404: model not found. Change the model in Settings."
                 else -> "Error " + e.code + ": " + m.take(200)
             }
         }
@@ -2115,7 +2120,7 @@ class MainActivity : Activity() {
         } catch (e: ApiError) {
             if (e.code == 429 && search) {
                 prefs.edit().putBoolean("search", false).apply()
-                runOnUiThread { toast("इस key पर Google Search नहीं चल रहा, बंद कर दिया") }
+                runOnUiThread { toast("Google Search disabled for this key due to quota") }
                 callApi(apiKey, model, false)
             } else {
                 throw e
