@@ -44,8 +44,10 @@ import android.widget.Switch
 import android.widget.TextView
 import android.widget.Toast
 import com.google.android.gms.auth.GoogleAuthUtil
+import com.google.android.gms.auth.UserRecoverableAuthException
 import com.google.android.gms.auth.api.signin.GoogleSignIn
 import com.google.android.gms.auth.api.signin.GoogleSignInOptions
+import com.google.android.gms.common.api.ApiException
 import com.google.android.gms.common.api.Scope
 import org.json.JSONArray
 import org.json.JSONObject
@@ -71,6 +73,7 @@ private const val REQ_SETTINGS = 102
 private const val REQ_MIC = 103
 private const val REQ_HOST = 104
 private const val REQ_DRIVE_SIGNIN = 105
+private const val REQ_DRIVE_CONSENT = 106
 private const val DRIVE_FILE_NAME = "vicky_memory.json"
 private const val ST_IDLE = 0
 private const val ST_LISTEN = 1
@@ -472,6 +475,8 @@ class MainActivity : Activity() {
     private lateinit var histBox: LinearLayout
     private lateinit var lockOverlay: LinearLayout
     private var customModelField: EditText? = null
+    private var driveStatusLabel: TextView? = null
+    private var driveConnectBtn: TextView? = null
 
     private var recognizer: SpeechRecognizer? = null
     private var tts: TextToSpeech? = null
@@ -490,6 +495,8 @@ class MainActivity : Activity() {
     private var panel = PANEL_NONE
     private var langTag = "hi-IN"
     private var idleTimeouts = 0
+    private var driveConnected = false
+    private var driveEmail: String? = null
 
     private val history = ArrayList<Pair<Boolean, String>>()
     private val shown = ArrayList<Pair<Boolean, String>>()
@@ -504,6 +511,8 @@ class MainActivity : Activity() {
         langTag = prefs.getString("lang", "hi-IN") ?: "hi-IN"
         lockMs = prefs.getLong("lock_ms", 60000L)
         guest = prefs.getBoolean("guest", false)
+        driveConnected = prefs.getBoolean("drive_connected", false)
+        driveEmail = prefs.getString("drive_email", null)
         loadHist()
         applyTheme()
         setContentView(buildUi())
@@ -512,7 +521,7 @@ class MainActivity : Activity() {
         setState(ST_IDLE)
         refreshLockUi()
         mainLayout.requestFocus()
-        if (!guest) loadDriveMemory()
+        if (!guest) refreshExistingDriveAccount(silent = true)
     }
 
     override fun onResume() {
@@ -929,11 +938,33 @@ class MainActivity : Activity() {
             val m = f.text.toString().trim()
             if (m.isNotEmpty()) prefs.edit().putString("model", m).apply()
         }
+        driveStatusLabel = null
+        driveConnectBtn = null
         showPanel(PANEL_NONE)
+    }
+
+    private fun refreshDriveUi() {
+        val lbl = driveStatusLabel
+        val btn = driveConnectBtn
+        if (lbl != null) {
+            if (driveConnected) {
+                val who = driveEmail?.takeIf { it.isNotBlank() } ?: "Connected"
+                lbl.text = "DRIVE: CONNECTED ($who) • MEMORIES: ${longTermMemories.size}"
+                lbl.setTextColor(Pal.green)
+            } else {
+                lbl.text = "DRIVE: NOT CONNECTED"
+                lbl.setTextColor(Pal.amber)
+            }
+        }
+        if (btn != null) {
+            btn.text = if (driveConnected) "RECONNECT GOOGLE DRIVE" else "CONNECT GOOGLE DRIVE"
+        }
     }
 
     private fun populateSettings() {
         settingsBox.removeAllViews()
+        driveStatusLabel = null
+        driveConnectBtn = null
         val mp = ViewGroup.LayoutParams.MATCH_PARENT
         val wc = ViewGroup.LayoutParams.WRAP_CONTENT
 
@@ -1075,17 +1106,22 @@ class MainActivity : Activity() {
             prefs.edit().putBoolean("speak_typed", v).apply()
         }, 6)
 
-        // privacy
-        add(title("PRIVACY"), 26)
+        // privacy & drive memory
+        add(title("PRIVACY & GOOGLE DRIVE MEMORY"), 26)
         val hb = hudButton("VIEW HISTORY (" + hist.size + ")", false, Pal.accent)
         hb.setOnClickListener { showPanel(PANEL_HISTORY) }
         add(hb, 6)
+        val dStatus = label("", 11f, Pal.amber, true)
+        driveStatusLabel = dStatus
+        add(dStatus, 10)
         val drb = hudButton("CONNECT GOOGLE DRIVE", false, Pal.accent)
+        driveConnectBtn = drb
         drb.setOnClickListener { connectGoogleDrive() }
-        add(drb, 10)
+        add(drb, 6)
+        refreshDriveUi()
         val gb = hudButton("ENTER GUEST MODE", false, Pal.gold)
         gb.setOnClickListener { enterGuest() }
-        add(gb, 10)
+        add(gb, 12)
         val done = hudButton("DONE", true, Pal.accent)
         done.setOnClickListener { closeSettings() }
         add(done, 26)
@@ -1232,9 +1268,29 @@ class MainActivity : Activity() {
         if (requestCode == REQ_DRIVE_SIGNIN) {
             authInProgress = false
             skipNextLock = true
+            if (resultCode != RESULT_OK || guest) {
+                toast("Google Drive साइन-इन रद्द या असफल रहा")
+                return
+            }
+            val task = GoogleSignIn.getSignedInAccountFromIntent(data)
+            try {
+                val acc = task.getResult(ApiException::class.java)
+                val email = acc?.email
+                setDriveConnectionState(true, email)
+                syncDriveMemory(createIfMissing = true, showFeedback = true)
+            } catch (e: ApiException) {
+                setDriveConnectionState(false, null)
+                toast("Drive sign-in error (${e.statusCode}): ${e.message ?: "असफल"}")
+            }
+            return
+        }
+        if (requestCode == REQ_DRIVE_CONSENT) {
+            authInProgress = false
+            skipNextLock = true
             if (resultCode == RESULT_OK && !guest) {
-                loadDriveMemory()
-                toast("Google Drive कनेक्ट हो गया")
+                syncDriveMemory(createIfMissing = true, showFeedback = true)
+            } else {
+                toast("Google Drive अनुमति पूरी नहीं हुई")
             }
             return
         }
@@ -1274,7 +1330,28 @@ class MainActivity : Activity() {
         clearChat()
         applyMode()
         refreshLockUi()
-        loadDriveMemory()
+        refreshExistingDriveAccount(silent = true)
+    }
+
+    private fun setDriveConnectionState(connected: Boolean, email: String?) {
+        driveConnected = connected
+        driveEmail = email
+        prefs.edit()
+            .putBoolean("drive_connected", connected)
+            .putString("drive_email", email)
+            .apply()
+        runOnUiThread { refreshDriveUi() }
+    }
+
+    private fun refreshExistingDriveAccount(silent: Boolean) {
+        if (guest) return
+        val acc = GoogleSignIn.getLastSignedInAccount(this)
+        if (acc != null) {
+            setDriveConnectionState(true, acc.email ?: driveEmail)
+            syncDriveMemory(createIfMissing = true, showFeedback = !silent)
+        } else if (driveConnected) {
+            setDriveConnectionState(false, null)
+        }
     }
 
     private fun connectGoogleDrive() {
@@ -1292,14 +1369,38 @@ class MainActivity : Activity() {
         startActivityForResult(client.signInIntent, REQ_DRIVE_SIGNIN)
     }
 
-    private fun driveAccessToken(): String? {
-        if (guest) return null
-        val account = GoogleSignIn.getLastSignedInAccount(this) ?: return null
-        val androidAccount = account.account ?: return null
+    private sealed class TokenResult {
+        data class Ok(val token: String, val email: String?) : TokenResult()
+        data class NeedConsent(val intent: Intent) : TokenResult()
+        data class Fail(val reason: String) : TokenResult()
+    }
+
+    private fun acquireDriveToken(): TokenResult {
+        if (guest) return TokenResult.Fail("Guest Mode सक्रिय है")
+        val account = GoogleSignIn.getLastSignedInAccount(this)
+            ?: return TokenResult.Fail("कोई Google अकाउंट साइन-इन नहीं मिला")
+        val androidAccount = account.account
+            ?: return TokenResult.Fail("Google अकाउंट विवरण नहीं मिला")
         return try {
-            GoogleAuthUtil.getToken(this, androidAccount, "oauth2:https://www.googleapis.com/auth/drive.file")
-        } catch (_: Exception) {
-            null
+            val token = GoogleAuthUtil.getToken(
+                this,
+                androidAccount,
+                "oauth2:https://www.googleapis.com/auth/drive.file"
+            )
+            if (token.isNullOrBlank()) {
+                TokenResult.Fail("Google Drive एक्सेस टोकन खाली आया")
+            } else {
+                TokenResult.Ok(token, account.email)
+            }
+        } catch (e: UserRecoverableAuthException) {
+            val intent = e.intent
+            if (intent != null) {
+                TokenResult.NeedConsent(intent)
+            } else {
+                TokenResult.Fail("Google Drive अनुमति आवश्यक है")
+            }
+        } catch (e: Exception) {
+            TokenResult.Fail(e.message ?: e.javaClass.simpleName)
         }
     }
 
@@ -1308,6 +1409,7 @@ class MainActivity : Activity() {
         root.put("assistant_name", "VICKY")
         root.put("creator", "Vikram")
         root.put("user_name", "Vikram")
+        root.put("updated_at", SimpleDateFormat("yyyy-MM-dd HH:mm:ss", Locale.ENGLISH).format(Date()))
         val arr = JSONArray()
         for (m in longTermMemories) arr.put(m)
         root.put("memories", arr)
@@ -1329,18 +1431,25 @@ class MainActivity : Activity() {
         }
     }
 
-    private fun findDriveMemoryFileId(token: String): String? {
+    private fun findDriveMemoryFileId(token: String): Pair<String?, String?> {
         val q = URLEncoder.encode("name='$DRIVE_FILE_NAME' and trashed=false", "UTF-8")
         val conn = URL("https://www.googleapis.com/drive/v3/files?q=$q&fields=files(id,name)").openConnection() as HttpURLConnection
         conn.requestMethod = "GET"
+        conn.connectTimeout = 20000
+        conn.readTimeout = 20000
         conn.setRequestProperty("Authorization", "Bearer $token")
-        if (conn.responseCode !in 200..299) return null
-        val body = conn.inputStream.bufferedReader().use { it.readText() }
-        val files = JSONObject(body).optJSONArray("files") ?: return null
-        return if (files.length() > 0) files.getJSONObject(0).optString("id", null) else null
+        val code = conn.responseCode
+        val bodyText = (if (code in 200..299) conn.inputStream else conn.errorStream)
+            ?.bufferedReader(Charsets.UTF_8)?.use { it.readText() } ?: ""
+        if (code !in 200..299) {
+            return Pair(null, "Drive खोज विफल (HTTP $code): ${bodyText.take(120)}")
+        }
+        val files = JSONObject(bodyText).optJSONArray("files")
+        val id = if (files != null && files.length() > 0) files.getJSONObject(0).optString("id", null) else null
+        return Pair(id, null)
     }
 
-    private fun uploadDriveMemory(token: String, existingFileId: String?) {
+    private fun uploadDriveMemory(token: String, existingFileId: String?): String? {
         val boundary = "===vicky_boundary==="
         val metadata = JSONObject().apply {
             put("name", DRIVE_FILE_NAME)
@@ -1363,36 +1472,82 @@ class MainActivity : Activity() {
         }
         val conn = URL(url).openConnection() as HttpURLConnection
         conn.requestMethod = if (existingFileId != null) "PATCH" else "POST"
+        conn.connectTimeout = 20000
+        conn.readTimeout = 20000
         conn.setRequestProperty("Authorization", "Bearer $token")
         conn.setRequestProperty("Content-Type", "multipart/related; boundary=$boundary")
         conn.doOutput = true
         conn.outputStream.use { it.write(payload.toByteArray(Charsets.UTF_8)) }
-        conn.responseCode
+        val code = conn.responseCode
+        val errText = if (code !in 200..299) {
+            conn.errorStream?.bufferedReader(Charsets.UTF_8)?.use { it.readText() } ?: ""
+        } else {
+            ""
+        }
+        return if (code in 200..299) null else "Drive अपलोड विफल (HTTP $code): ${errText.take(120)}"
     }
 
-    private fun loadDriveMemory() {
+    private fun syncDriveMemory(createIfMissing: Boolean, showFeedback: Boolean) {
         if (guest) return
         Thread {
-            val token = driveAccessToken() ?: return@Thread
-            try {
-                val fileId = findDriveMemoryFileId(token)
-                if (fileId != null) {
-                    val conn = URL("https://www.googleapis.com/drive/v3/files/$fileId?alt=media").openConnection() as HttpURLConnection
-                    conn.requestMethod = "GET"
-                    conn.setRequestProperty("Authorization", "Bearer $token")
-                    if (conn.responseCode in 200..299) {
-                        val txt = conn.inputStream.bufferedReader().use { it.readText() }
-                        parseMemoryJson(txt)
+            when (val tok = acquireDriveToken()) {
+                is TokenResult.NeedConsent -> {
+                    runOnUiThread {
+                        authInProgress = true
+                        skipNextLock = true
+                        startActivityForResult(tok.intent, REQ_DRIVE_CONSENT)
                     }
-                } else {
-                    uploadDriveMemory(token, null)
                 }
-            } catch (_: Exception) {
+                is TokenResult.Fail -> {
+                    setDriveConnectionState(false, null)
+                    if (showFeedback) {
+                        runOnUiThread { toast("Drive कनेक्ट नहीं हो सका: ${tok.reason}") }
+                    }
+                }
+                is TokenResult.Ok -> {
+                    setDriveConnectionState(true, tok.email ?: driveEmail)
+                    val (fileId, findErr) = findDriveMemoryFileId(tok.token)
+                    if (findErr != null) {
+                        if (showFeedback) runOnUiThread { toast(findErr) }
+                        return@Thread
+                    }
+                    if (fileId != null) {
+                        val dlConn = URL("https://www.googleapis.com/drive/v3/files/$fileId?alt=media").openConnection() as HttpURLConnection
+                        dlConn.requestMethod = "GET"
+                        dlConn.connectTimeout = 20000
+                        dlConn.readTimeout = 20000
+                        dlConn.setRequestProperty("Authorization", "Bearer ${tok.token}")
+                        val code = dlConn.responseCode
+                        if (code in 200..299) {
+                            val txt = dlConn.inputStream.bufferedReader(Charsets.UTF_8).use { it.readText() }
+                            parseMemoryJson(txt)
+                            runOnUiThread {
+                                refreshDriveUi()
+                                if (showFeedback) toast("Drive से $DRIVE_FILE_NAME लोड हो गई (${longTermMemories.size} यादें)")
+                            }
+                        } else if (showFeedback) {
+                            runOnUiThread { toast("Drive फ़ाइल पढ़ी नहीं जा सकी (HTTP $code)") }
+                        }
+                    } else if (createIfMissing) {
+                        val upErr = uploadDriveMemory(tok.token, null)
+                        runOnUiThread {
+                            refreshDriveUi()
+                            if (showFeedback) {
+                                if (upErr == null) toast("Google Drive में $DRIVE_FILE_NAME बन गई")
+                                else toast(upErr)
+                            }
+                        }
+                    }
+                }
             }
         }.start()
     }
 
-    private fun saveLongTermMemory(note: String) {
+    private fun loadDriveMemory() {
+        syncDriveMemory(createIfMissing = true, showFeedback = false)
+    }
+
+    private fun saveLongTermMemory(note: String, showFeedback: Boolean = true) {
         if (guest) return
         val cleanNote = note.trim()
         if (cleanNote.isEmpty()) return
@@ -1400,14 +1555,57 @@ class MainActivity : Activity() {
             longTermMemories.add(cleanNote)
             if (longTermMemories.size > 100) longTermMemories.removeAt(0)
         }
+        runOnUiThread { refreshDriveUi() }
         Thread {
-            val token = driveAccessToken() ?: return@Thread
-            try {
-                val fileId = findDriveMemoryFileId(token)
-                uploadDriveMemory(token, fileId)
-            } catch (_: Exception) {
+            when (val tok = acquireDriveToken()) {
+                is TokenResult.NeedConsent -> {
+                    runOnUiThread {
+                        authInProgress = true
+                        skipNextLock = true
+                        startActivityForResult(tok.intent, REQ_DRIVE_CONSENT)
+                    }
+                }
+                is TokenResult.Fail -> {
+                    setDriveConnectionState(false, null)
+                    if (showFeedback) {
+                        runOnUiThread { toast("Drive सेव नहीं हो सका: ${tok.reason}") }
+                    }
+                }
+                is TokenResult.Ok -> {
+                    setDriveConnectionState(true, tok.email ?: driveEmail)
+                    val (fileId, findErr) = findDriveMemoryFileId(tok.token)
+                    if (findErr != null) {
+                        if (showFeedback) runOnUiThread { toast(findErr) }
+                        return@Thread
+                    }
+                    val upErr = uploadDriveMemory(tok.token, fileId)
+                    runOnUiThread {
+                        refreshDriveUi()
+                        if (showFeedback) {
+                            if (upErr == null) toast("Drive में सेव हो गया: $cleanNote")
+                            else toast(upErr)
+                        }
+                    }
+                }
             }
         }.start()
+    }
+
+    private fun extractMemoryToSave(raw: String): String? {
+        val trimmed = raw.trim()
+        val prefixes = listOf(
+            "याद रखो कि ", "याद रखो ", "यह याद रखो कि ", "यह याद रखो ",
+            "सेव कर लो कि ", "सेव कर लो ", "मेमोरी में सेव करो ", "मेमोरी में रखो ",
+            "remember that ", "remember "
+        )
+        val lower = trimmed.lowercase(Locale.ROOT)
+        for (p in prefixes) {
+            if (lower.startsWith(p.lowercase(Locale.ROOT))) {
+                val rest = trimmed.substring(p.length).trim()
+                if (rest.isNotEmpty()) return rest
+            }
+        }
+        return null
     }
 
     private fun memoryContextBlock(): String {
@@ -1543,6 +1741,23 @@ class MainActivity : Activity() {
         stopSpeaking()
         mood = 0
         addMsg(true, q)
+
+        if (!guest) {
+            val memNote = extractMemoryToSave(q)
+            if (memNote != null) {
+                saveLongTermMemory(memNote, showFeedback = true)
+                val hi = q.any { it in '\u0900'..'\u097F' }
+                val reply = if (hi) {
+                    "यह बात Google Drive की मेमोरी में सेव कर ली है: $memNote"
+                } else {
+                    "Saved to Google Drive memory: $memNote"
+                }
+                addMsg(false, reply)
+                if (fromVoice) speak(reply) else setState(ST_IDLE)
+                return
+            }
+        }
+
         val local = localCommand(q)
         if (local != null) {
             addMsg(false, local)
