@@ -75,7 +75,6 @@ private val ORB_G2 = Color.parseColor("#00E59B")
 private val ORB_A1 = Color.parseColor("#FFD27D")
 private val ORB_A2 = Color.parseColor("#FF9900")
 
-// Recommended free + fast models
 private val MODEL_OPTIONS = arrayOf(
     "gemini-3.8-flash",
     "gemini-3.5-flash-lite",
@@ -88,7 +87,7 @@ private class ApiError(val code: Int, val body: String) : Exception(body)
 
 private class ArcView(ctx: Context) : View(ctx) {
     var state = ST_IDLE
-    var mood = 0 // 0=normal, 1=happy, 2=tense, 3=calm
+    var mood = 0
     private var s = 1f
     private var dOuterA: DashPathEffect? = null
     private var dOuterB: DashPathEffect? = null
@@ -413,7 +412,7 @@ class MainActivity : Activity() {
             topMargin = dp(8)
         })
 
-        // Reactor (smaller for more chat space)
+        // Reactor (smaller)
         topArea = LinearLayout(this)
         topArea.orientation = LinearLayout.VERTICAL
         topArea.gravity = Gravity.CENTER_HORIZONTAL
@@ -762,6 +761,11 @@ class MainActivity : Activity() {
         listening = false
         tts?.stop()
         if (sendBusy) setState(ST_THINK) else setState(ST_IDLE)
+    }
+
+    private fun stopSpeaking() {
+        tts?.stop()
+        if (state == ST_SPEAK) setState(ST_IDLE)
     }
 
     // ---------- chat ----------
