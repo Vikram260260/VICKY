@@ -43,10 +43,15 @@ import android.widget.ScrollView
 import android.widget.Switch
 import android.widget.TextView
 import android.widget.Toast
+import com.google.android.gms.auth.GoogleAuthUtil
+import com.google.android.gms.auth.api.signin.GoogleSignIn
+import com.google.android.gms.auth.api.signin.GoogleSignInOptions
+import com.google.android.gms.common.api.Scope
 import org.json.JSONArray
 import org.json.JSONObject
 import java.net.HttpURLConnection
 import java.net.URL
+import java.net.URLEncoder
 import java.security.KeyStore
 import java.text.SimpleDateFormat
 import java.util.Date
@@ -65,6 +70,8 @@ private const val REQ_UNLOCK = 101
 private const val REQ_SETTINGS = 102
 private const val REQ_MIC = 103
 private const val REQ_HOST = 104
+private const val REQ_DRIVE_SIGNIN = 105
+private const val DRIVE_FILE_NAME = "vicky_memory.json"
 private const val ST_IDLE = 0
 private const val ST_LISTEN = 1
 private const val ST_THINK = 2
@@ -107,6 +114,8 @@ private val NUM_WORDS = mapOf(
 )
 
 private val OWNER_PROMPT = """
+Your name is VICKY. Your creator is Vikram (Vikram built you). The user's name is Vikram.
+Never say you were created by Google or any other company. If asked who made you or who the user is, clearly say Vikram.
 You are VICKY, a personal AI voice assistant for one owner. You are calm, disciplined, precise and confident like a professional system.
 Language rule: always reply in the language the user wrote or spoke. Hindi in Devanagari gets Hindi in Devanagari. English gets English. Hinglish (Hindi in Roman letters, or mixed) gets natural Hinglish. Never switch language on your own.
 Do not greet or introduce yourself unless the user greets you first.
@@ -279,7 +288,6 @@ private class ArcView(ctx: Context) : View(ctx) {
         }
         smooth += (tgt - smooth) * 0.2f
 
-        // background glow
         fill.shader = RadialGradient(
             cx, cy, rr,
             intArrayOf(Pal.alpha(c, 50), Pal.alpha(c, 0)),
@@ -288,7 +296,6 @@ private class ArcView(ctx: Context) : View(ctx) {
         canvas.drawCircle(cx, cy, rr, fill)
         fill.shader = null
 
-        // outer rings
         line.pathEffect = null
         line.strokeWidth = base * 1.6f
         line.color = Pal.alpha(c, 120)
@@ -297,7 +304,6 @@ private class ArcView(ctx: Context) : View(ctx) {
         line.color = Pal.alpha(c, 70)
         canvas.drawCircle(cx, cy, rr * 0.92f, line)
 
-        // blue arcs with end nodes
         line.strokeWidth = base * 2f
         line.color = Pal.alpha(c, 210)
         arcAt(canvas, cx, cy, rr * 0.86f, 125f, 110f)
@@ -311,7 +317,6 @@ private class ArcView(ctx: Context) : View(ctx) {
             dotAt(canvas, cx, cy, rr * 0.86f, d, rr * 0.03f)
         }
 
-        // curved text on rings
         txt.typeface = tfMed
         txt.letterSpacing = 0.14f
         txt.textAlign = Paint.Align.LEFT
@@ -320,14 +325,12 @@ private class ArcView(ctx: Context) : View(ctx) {
         ringText(canvas, cx, cy, rr * 0.86f, true, "PERSONAL ASSISTANT", rr * 0.075f)
         ringText(canvas, cx, cy, rr * 0.86f, false, "PERSONAL ASSISTANT", rr * 0.075f)
 
-        // dotted ring around the sphere
         line.strokeWidth = base
         line.color = Pal.alpha(c, 110)
         line.pathEffect = DashPathEffect(floatArrayOf(base * 2f, base * 5f), t * base * 6f)
         canvas.drawCircle(cx, cy, rr * 0.60f, line)
         line.pathEffect = null
 
-        // side waveforms
         line.strokeWidth = base
         val x0 = rr * 0.48f
         val x1 = rr * 0.93f
@@ -348,7 +351,6 @@ private class ArcView(ctx: Context) : View(ctx) {
             }
         }
 
-        // gold arcs
         val gs = t * (if (state == ST_THINK) 70f else 10f)
         line.strokeWidth = base * 2.2f
         line.color = Pal.alpha(Pal.gold, 230)
@@ -361,7 +363,6 @@ private class ArcView(ctx: Context) : View(ctx) {
         tickAt(canvas, cx, cy, rr * 0.70f, 270f + gs, rr * 0.025f)
         tickAt(canvas, cx, cy, rr * 0.70f, 90f + gs, rr * 0.025f)
 
-        // sphere
         val rs = rr * 0.47f * (1f + 0.015f * sin(t * 2.2f) + 0.05f * smooth)
         fill.shader = RadialGradient(
             cx - rs * 0.3f, cy - rs * 0.3f, rs * 1.5f,
@@ -413,7 +414,6 @@ private class ArcView(ctx: Context) : View(ctx) {
             canvas.drawCircle(px[i], py[i], rr * (0.011f + 0.012f * maxOf(0f, pz[i])), fill)
         }
 
-        // orbits
         for (o in 0 until 2) {
             canvas.save()
             canvas.rotate((if (o == 0) 28f else -28f) + t * (if (o == 0) 5f else -4f), cx, cy)
@@ -427,7 +427,6 @@ private class ArcView(ctx: Context) : View(ctx) {
             canvas.restore()
         }
 
-        // centre text
         txt.typeface = tfBold
         txt.letterSpacing = 0.12f
         txt.textAlign = Paint.Align.CENTER
@@ -495,6 +494,7 @@ class MainActivity : Activity() {
     private val history = ArrayList<Pair<Boolean, String>>()
     private val shown = ArrayList<Pair<Boolean, String>>()
     private val hist = ArrayList<HistEntry>()
+    private val longTermMemories = ArrayList<String>()
 
     // ================= lifecycle =================
 
@@ -512,6 +512,7 @@ class MainActivity : Activity() {
         setState(ST_IDLE)
         refreshLockUi()
         mainLayout.requestFocus()
+        if (!guest) loadDriveMemory()
     }
 
     override fun onResume() {
@@ -1079,6 +1080,9 @@ class MainActivity : Activity() {
         val hb = hudButton("VIEW HISTORY (" + hist.size + ")", false, Pal.accent)
         hb.setOnClickListener { showPanel(PANEL_HISTORY) }
         add(hb, 6)
+        val drb = hudButton("CONNECT GOOGLE DRIVE", false, Pal.accent)
+        drb.setOnClickListener { connectGoogleDrive() }
+        add(drb, 10)
         val gb = hudButton("ENTER GUEST MODE", false, Pal.gold)
         gb.setOnClickListener { enterGuest() }
         add(gb, 10)
@@ -1196,7 +1200,7 @@ class MainActivity : Activity() {
         return frame
     }
 
-    // ================= lock / guest =================
+    // ================= lock / guest / drive =================
 
     private fun refreshLockUi() {
         lockOverlay.visibility = if (unlocked || guest || lockMs < 0L) View.GONE else View.VISIBLE
@@ -1225,6 +1229,15 @@ class MainActivity : Activity() {
 
     override fun onActivityResult(requestCode: Int, resultCode: Int, data: Intent?) {
         super.onActivityResult(requestCode, resultCode, data)
+        if (requestCode == REQ_DRIVE_SIGNIN) {
+            authInProgress = false
+            skipNextLock = true
+            if (resultCode == RESULT_OK && !guest) {
+                loadDriveMemory()
+                toast("Google Drive कनेक्ट हो गया")
+            }
+            return
+        }
         if (requestCode == REQ_UNLOCK || requestCode == REQ_SETTINGS || requestCode == REQ_HOST) {
             authInProgress = false
             skipNextLock = true
@@ -1261,6 +1274,145 @@ class MainActivity : Activity() {
         clearChat()
         applyMode()
         refreshLockUi()
+        loadDriveMemory()
+    }
+
+    private fun connectGoogleDrive() {
+        if (guest) {
+            toast("Guest Mode में Google Drive कनेक्ट नहीं होगा")
+            return
+        }
+        val gso = GoogleSignInOptions.Builder(GoogleSignInOptions.DEFAULT_SIGN_IN)
+            .requestEmail()
+            .requestScopes(Scope("https://www.googleapis.com/auth/drive.file"))
+            .build()
+        val client = GoogleSignIn.getClient(this, gso)
+        authInProgress = true
+        skipNextLock = true
+        startActivityForResult(client.signInIntent, REQ_DRIVE_SIGNIN)
+    }
+
+    private fun driveAccessToken(): String? {
+        if (guest) return null
+        val account = GoogleSignIn.getLastSignedInAccount(this) ?: return null
+        val androidAccount = account.account ?: return null
+        return try {
+            GoogleAuthUtil.getToken(this, androidAccount, "oauth2:https://www.googleapis.com/auth/drive.file")
+        } catch (_: Exception) {
+            null
+        }
+    }
+
+    private fun buildMemoryJson(): String {
+        val root = JSONObject()
+        root.put("assistant_name", "VICKY")
+        root.put("creator", "Vikram")
+        root.put("user_name", "Vikram")
+        val arr = JSONArray()
+        for (m in longTermMemories) arr.put(m)
+        root.put("memories", arr)
+        return root.toString(2)
+    }
+
+    private fun parseMemoryJson(jsonText: String) {
+        longTermMemories.clear()
+        try {
+            val root = JSONObject(jsonText)
+            val arr = root.optJSONArray("memories") ?: return
+            for (i in 0 until arr.length()) {
+                val item = arr.optString(i).trim()
+                if (item.isNotEmpty() && !longTermMemories.contains(item)) {
+                    longTermMemories.add(item)
+                }
+            }
+        } catch (_: Exception) {
+        }
+    }
+
+    private fun findDriveMemoryFileId(token: String): String? {
+        val q = URLEncoder.encode("name='$DRIVE_FILE_NAME' and trashed=false", "UTF-8")
+        val conn = URL("https://www.googleapis.com/drive/v3/files?q=$q&fields=files(id,name)").openConnection() as HttpURLConnection
+        conn.requestMethod = "GET"
+        conn.setRequestProperty("Authorization", "Bearer $token")
+        if (conn.responseCode !in 200..299) return null
+        val body = conn.inputStream.bufferedReader().use { it.readText() }
+        val files = JSONObject(body).optJSONArray("files") ?: return null
+        return if (files.length() > 0) files.getJSONObject(0).optString("id", null) else null
+    }
+
+    private fun uploadDriveMemory(token: String, existingFileId: String?) {
+        val boundary = "===vicky_boundary==="
+        val metadata = JSONObject().apply {
+            put("name", DRIVE_FILE_NAME)
+            if (existingFileId == null) put("mimeType", "application/json")
+        }.toString()
+        val content = buildMemoryJson()
+        val payload = buildString {
+            append("--$boundary\r\n")
+            append("Content-Type: application/json; charset=UTF-8\r\n\r\n")
+            append(metadata).append("\r\n")
+            append("--$boundary\r\n")
+            append("Content-Type: application/json; charset=UTF-8\r\n\r\n")
+            append(content).append("\r\n")
+            append("--$boundary--\r\n")
+        }
+        val url = if (existingFileId != null) {
+            "https://www.googleapis.com/upload/drive/v3/files/$existingFileId?uploadType=multipart"
+        } else {
+            "https://www.googleapis.com/upload/drive/v3/files?uploadType=multipart"
+        }
+        val conn = URL(url).openConnection() as HttpURLConnection
+        conn.requestMethod = if (existingFileId != null) "PATCH" else "POST"
+        conn.setRequestProperty("Authorization", "Bearer $token")
+        conn.setRequestProperty("Content-Type", "multipart/related; boundary=$boundary")
+        conn.doOutput = true
+        conn.outputStream.use { it.write(payload.toByteArray(Charsets.UTF_8)) }
+        conn.responseCode
+    }
+
+    private fun loadDriveMemory() {
+        if (guest) return
+        Thread {
+            val token = driveAccessToken() ?: return@Thread
+            try {
+                val fileId = findDriveMemoryFileId(token)
+                if (fileId != null) {
+                    val conn = URL("https://www.googleapis.com/drive/v3/files/$fileId?alt=media").openConnection() as HttpURLConnection
+                    conn.requestMethod = "GET"
+                    conn.setRequestProperty("Authorization", "Bearer $token")
+                    if (conn.responseCode in 200..299) {
+                        val txt = conn.inputStream.bufferedReader().use { it.readText() }
+                        parseMemoryJson(txt)
+                    }
+                } else {
+                    uploadDriveMemory(token, null)
+                }
+            } catch (_: Exception) {
+            }
+        }.start()
+    }
+
+    private fun saveLongTermMemory(note: String) {
+        if (guest) return
+        val cleanNote = note.trim()
+        if (cleanNote.isEmpty()) return
+        if (!longTermMemories.contains(cleanNote)) {
+            longTermMemories.add(cleanNote)
+            if (longTermMemories.size > 100) longTermMemories.removeAt(0)
+        }
+        Thread {
+            val token = driveAccessToken() ?: return@Thread
+            try {
+                val fileId = findDriveMemoryFileId(token)
+                uploadDriveMemory(token, fileId)
+            } catch (_: Exception) {
+            }
+        }.start()
+    }
+
+    private fun memoryContextBlock(): String {
+        if (guest || longTermMemories.isEmpty()) return ""
+        return "\nSaved long-term memory for Vikram:\n- " + longTermMemories.joinToString("\n- ")
     }
 
     private fun applyMode() {
@@ -1774,7 +1926,10 @@ class MainActivity : Activity() {
         val body = JSONObject()
         body.put("model", model)
         body.put("input", reqSteps)
-        body.put("system_instruction", (if (guest) GUEST_PROMPT else OWNER_PROMPT) + "\n" + nowContext())
+        body.put(
+            "system_instruction",
+            (if (guest) GUEST_PROMPT else OWNER_PROMPT) + "\n" + nowContext() + memoryContextBlock()
+        )
         if (search) {
             body.put("tools", JSONArray().put(JSONObject().put("type", "google_search")))
         }
