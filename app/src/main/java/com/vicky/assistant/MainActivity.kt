@@ -2,6 +2,7 @@ package com.vicky.assistant
 
 import android.Manifest
 import android.app.Activity
+import android.app.AlertDialog
 import android.app.KeyguardManager
 import android.content.Context
 import android.content.Intent
@@ -18,8 +19,15 @@ import android.graphics.RectF
 import android.graphics.Shader
 import android.graphics.Typeface
 import android.graphics.drawable.GradientDrawable
+import android.media.AudioAttributes
+import android.media.AudioFormat
+import android.media.AudioTrack
+import android.net.Uri
+import android.os.Build
 import android.os.Bundle
 import android.os.SystemClock
+import android.provider.AlarmClock
+import android.provider.CalendarContract
 import android.security.keystore.KeyGenParameterSpec
 import android.security.keystore.KeyProperties
 import android.speech.RecognitionListener
@@ -27,7 +35,6 @@ import android.speech.RecognizerIntent
 import android.speech.SpeechRecognizer
 import android.speech.tts.TextToSpeech
 import android.speech.tts.UtteranceProgressListener
-import android.speech.tts.Voice
 import android.text.InputType
 import android.text.TextUtils
 import android.util.Base64
@@ -35,7 +42,6 @@ import android.view.Gravity
 import android.view.MotionEvent
 import android.view.View
 import android.view.ViewGroup
-import android.view.WindowManager
 import android.view.inputmethod.InputMethodManager
 import android.widget.EditText
 import android.widget.FrameLayout
@@ -44,21 +50,22 @@ import android.widget.ScrollView
 import android.widget.Switch
 import android.widget.TextView
 import android.widget.Toast
-import com.google.android.gms.auth.GoogleAuthUtil
-import com.google.android.gms.auth.UserRecoverableAuthException
-import com.google.android.gms.auth.api.signin.GoogleSignIn
-import com.google.android.gms.auth.api.signin.GoogleSignInOptions
+import com.google.android.gms.auth.api.identity.AuthorizationRequest
+import com.google.android.gms.auth.api.identity.Identity
 import com.google.android.gms.common.api.ApiException
 import com.google.android.gms.common.api.Scope
+import com.google.android.gms.tasks.Tasks
 import org.json.JSONArray
 import org.json.JSONObject
 import java.net.HttpURLConnection
 import java.net.URL
-import java.net.URLEncoder
 import java.security.KeyStore
+import java.security.MessageDigest
 import java.text.SimpleDateFormat
+import java.util.Calendar
 import java.util.Date
 import java.util.Locale
+import java.util.concurrent.CountDownLatch
 import javax.crypto.Cipher
 import javax.crypto.KeyGenerator
 import javax.crypto.SecretKey
@@ -68,14 +75,15 @@ import kotlin.math.cos
 import kotlin.math.sin
 
 private const val DEFAULT_MODEL = "gemini-3.8-flash"
+private const val TTS_MODEL = "gemini-3.8-flash-lite-tts"
 private const val KEY_ALIAS = "vicky_master_key"
+private const val DRIVE_SCOPE = "https://www.googleapis.com/auth/drive.file"
+private const val DRIVE_FILE_NAME = "vicky_memory.json"
 private const val REQ_UNLOCK = 101
 private const val REQ_SETTINGS = 102
 private const val REQ_MIC = 103
 private const val REQ_HOST = 104
-private const val REQ_DRIVE_SIGNIN = 105
-private const val REQ_DRIVE_CONSENT = 106
-private const val DRIVE_FILE_NAME = "vicky_memory.json"
+private const val REQ_DRIVE = 105
 private const val ST_IDLE = 0
 private const val ST_LISTEN = 1
 private const val ST_THINK = 2
@@ -92,20 +100,35 @@ private val MODEL_OPTIONS = listOf(
     "gemini-4-neon"
 )
 
+private val VOICE_LABELS = listOf(
+    "Male Voice 1", "Male Voice 2", "Male Voice 3",
+    "Male Indian 1", "Male Indian 2", "Male Indian 3",
+    "Female 1", "Female 2", "Female 3",
+    "Phone voice (offline)"
+)
+private val VOICE_NAMES = listOf("Orus", "Iapetus", "Puck", "Umbriel", "Algieba", "Charon", "Kore", "Aoede", "Sulafat", "")
+private val VOICE_STYLES = listOf(
+    "a calm, natural male voice",
+    "a clear, steady male voice",
+    "a friendly, relaxed male voice",
+    "a very soft, gentle, calm Indian male voice with a natural Indian accent",
+    "a smooth, warm, soft Indian male voice with a natural Indian accent",
+    "a deep, soft, composed Indian male voice with a natural Indian accent",
+    "a calm, natural female voice",
+    "a soft, gentle female voice",
+    "a warm, soft female voice",
+    ""
+)
+
 private val HIST_W = setOf("history", "हिस्ट्री", "इतिहास", "itihas")
 private val DEL_W = setOf(
     "delete", "clear", "remove", "erase", "wipe",
     "मिटा", "मिटाओ", "मिटाइए", "मिटाइये", "हटा", "हटाओ", "डिलीट", "साफ", "क्लियर",
     "mita", "mitao", "hata", "hatao", "saaf", "saf"
 )
-private val THEME_W = setOf("theme", "थीम", "colour", "color", "कलर", "रंग", "rang")
-private val COLOR_W = listOf(
-    setOf("blue", "cyan", "नीला", "नीली", "नीले", "neela"),
-    setOf("green", "हरा", "हरी", "हरे", "ग्रीन", "hara"),
-    setOf("purple", "violet", "बैंगनी", "पर्पल", "baingani"),
-    setOf("orange", "नारंगी", "ऑरेंज", "narangi"),
-    setOf("red", "लाल", "रेड", "laal", "lal")
-)
+private val GUEST_W = setOf("guest", "गेस्ट", "जेस्ट", "गेस्ट्स")
+private val MODE_W = setOf("mode", "मोड", "मूड", "mod")
+private val MAIN_W = setOf("main", "मेन", "मैन", "owner", "host", "होस्ट", "ओनर")
 private val NEVER_W = setOf("never", "off", "disable", "बंद", "band", "कभी", "kabhi")
 private val NOW_W = setOf("instant", "instantly", "immediate", "immediately", "तुरंत", "तुरन्त", "turant", "फौरन", "fauran")
 private val NUM_WORDS = mapOf(
@@ -117,9 +140,9 @@ private val NUM_WORDS = mapOf(
     "aath" to 8, "nau" to 9, "das" to 10, "pandrah" to 15, "bees" to 20, "tees" to 30
 )
 
-private val OWNER_PROMPT = """
-Your name is VICKY. Your creator is Vikram (Vikram built you). The user's name is Vikram.
-Never say you were created by Google or any other company. If asked who made you or who the user is, clearly say Vikram.
+private val ACTION_RE = Regex("\\[\\[ACTION\\s*(\\{.*?\\})\\s*\\]\\]", RegexOption.DOT_MATCHES_ALL)
+
+private val BASE_PROMPT = """
 You are VICKY, a personal AI voice assistant for one owner. You are calm, disciplined, precise and confident like a professional system.
 Language rule: always reply in the language the user wrote or spoke. Hindi in Devanagari gets Hindi in Devanagari. English gets English. Hinglish (Hindi in Roman letters, or mixed) gets natural Hinglish. Never switch language on your own.
 Do not greet or introduce yourself unless the user greets you first.
@@ -127,8 +150,19 @@ Reply in plain text only. No markdown, no asterisks, no hash signs, no tables, b
 Never mention the current date or time unless the user asks for it. When the user asks, use the date and time from the context line.
 If the user's message starts with [VOICE], first give a short answer of 2-3 sentences. Give the full detailed answer only when the user says "पूरा बताओ" or "full batao". Never mention the [VOICE] tag.
 Use Google Search, when it is available, for fresh facts such as news, prices, scores or weather, and mention the source briefly.
-You cannot change app settings yourself; the app handles settings commands.
 Never ask for or repeat the user's API key or passwords.
+PHONE ACTIONS: You CAN control this phone through the app. Never say you lack permission or ability for the actions below. When the user asks for one, begin your reply with one tag per action, each on its own line, exactly in this format: [[ACTION {json}]] and then one short confirmation sentence in the user's language.
+- Alarm or reminder within the next 24 hours: {"a":"alarm","h":17,"m":30,"label":"short text"}
+- Reminder at a later date and time: {"a":"reminder","title":"short text","iso":"2026-12-25T09:00"}
+- Timer: {"a":"timer","sec":300,"label":"short text"}
+- Play or open something on YouTube: {"a":"youtube","q":"hanuman chalisa","play":true}
+- Open an app: {"a":"open_app","name":"WhatsApp"} (use the English app name)
+- Open the phone dialer: {"a":"call","number":"+911234567890"}
+- Maps or place search: {"a":"maps","q":"nearest pharmacy"}
+- Web search: {"a":"web","q":"text"}
+- Guest mode on: {"a":"guest"}. Dark mode: {"a":"dark","on":true}. Auto-lock time: {"a":"lock","sec":300}
+- Remember a fact for the future: {"a":"remember","text":"fact"}
+Use the current local date and time from the context line to compute times. Use 24-hour hours. If a time is missing, ask for it in one short question. Use an action only when the user clearly asks for it.
 """.trimIndent()
 
 private val GUEST_PROMPT = """
@@ -177,20 +211,12 @@ private object Pal {
     val green = Color.parseColor("#00E59B")
     val amber = Color.parseColor("#FFAA00")
     val red = Color.parseColor("#FB7185")
-    val accents = intArrayOf(
-        Color.parseColor("#00D2FF"),
-        Color.parseColor("#00E59B"),
-        Color.parseColor("#B388FF"),
-        Color.parseColor("#FF9800"),
-        Color.parseColor("#FF5252")
-    )
-    val accentNames = listOf("BLUE", "GREEN", "PURPLE", "ORANGE", "RED")
 
     fun alpha(c: Int, a: Int): Int = Color.argb(a, Color.red(c), Color.green(c), Color.blue(c))
 
-    fun setup(accentIdx: Int, isDark: Boolean) {
+    fun setup(isDark: Boolean) {
         dark = isDark
-        val base = accents[accentIdx.coerceIn(0, accents.size - 1)]
+        val base = Color.parseColor("#00D2FF")
         accent = if (isDark) base else lerpColor(base, Color.BLACK, 0.3f)
         bg = Color.parseColor(if (isDark) "#020813" else "#EEF4FA")
         panel = if (isDark) Color.argb(184, 6, 20, 42) else Color.argb(235, 255, 255, 255)
@@ -475,13 +501,19 @@ class MainActivity : Activity() {
     private lateinit var historyPanel: LinearLayout
     private lateinit var histBox: LinearLayout
     private lateinit var lockOverlay: LinearLayout
-    private var customModelField: EditText? = null
-    private var driveStatusLabel: TextView? = null
-    private var driveConnectBtn: TextView? = null
+
+    private var modelField: EditText? = null
+    private var nameField: EditText? = null
+    private var notesField: EditText? = null
+    private var driveLabelView: TextView? = null
 
     private var recognizer: SpeechRecognizer? = null
     private var tts: TextToSpeech? = null
     private var ttsReady = false
+    private var ttsBlocked = false
+    private var audioTrack: AudioTrack? = null
+    private var speakToken = 0
+    private var typeToken = 0
     private var state = ST_IDLE
     private var mood = 0
     private var listening = false
@@ -496,13 +528,13 @@ class MainActivity : Activity() {
     private var panel = PANEL_NONE
     private var langTag = "hi-IN"
     private var idleTimeouts = 0
-    private var driveConnected = false
-    private var driveEmail: String? = null
+    private var driveBusy = false
+    private var driveMsg = ""
 
     private val history = ArrayList<Pair<Boolean, String>>()
     private val shown = ArrayList<Pair<Boolean, String>>()
     private val hist = ArrayList<HistEntry>()
-    private val longTermMemories = ArrayList<String>()
+    private val notes = ArrayList<String>()
 
     // ================= lifecycle =================
 
@@ -512,24 +544,22 @@ class MainActivity : Activity() {
         langTag = prefs.getString("lang", "hi-IN") ?: "hi-IN"
         lockMs = prefs.getLong("lock_ms", 60000L)
         guest = prefs.getBoolean("guest", false)
-        driveConnected = prefs.getBoolean("drive_connected", false)
-        driveEmail = prefs.getString("drive_email", null)
         loadHist()
+        loadNotes()
+        if (!guest) restoreContext()
+        driveMsg = if (prefs.getBoolean("drive_on", false)) "DRIVE: CONNECTED" else "DRIVE: NOT CONNECTED"
         applyTheme()
-        window.clearFlags(WindowManager.LayoutParams.FLAG_SECURE)
         setContentView(buildUi())
         tts = TextToSpeech(this) { st -> ttsReady = (st == TextToSpeech.SUCCESS) }
         applyMode()
         setState(ST_IDLE)
         refreshLockUi()
         mainLayout.requestFocus()
-        if (!guest) refreshExistingDriveAccount(silent = true)
     }
 
     override fun onResume() {
         super.onResume()
         resumed = true
-        window.clearFlags(WindowManager.LayoutParams.FLAG_SECURE)
         if (authInProgress) return
         if (skipNextLock) {
             skipNextLock = false
@@ -590,7 +620,7 @@ class MainActivity : Activity() {
 
     @Suppress("DEPRECATION")
     private fun applyTheme() {
-        Pal.setup(prefs.getInt("accent", 0), isDark())
+        Pal.setup(isDark())
         window.statusBarColor = Pal.bg
         window.navigationBarColor = Pal.bg
         window.decorView.systemUiVisibility = if (Pal.dark) 0 else
@@ -611,11 +641,6 @@ class MainActivity : Activity() {
 
     private fun setMode(m: Int) {
         prefs.edit().putInt("mode", m).apply()
-        rebuild()
-    }
-
-    private fun setAccent(i: Int) {
-        prefs.edit().putInt("accent", i).apply()
         rebuild()
     }
 
@@ -642,24 +667,11 @@ class MainActivity : Activity() {
         return t
     }
 
-    private fun styleChip(t: TextView, selected: Boolean) {
-        if (selected) {
-            val g = GradientDrawable()
-            g.setColor(Pal.accent)
-            g.cornerRadius = dp(14).toFloat()
-            t.background = g
-            t.setTextColor(Pal.onAccent)
-        } else {
-            t.background = box(Pal.alpha(Pal.accent, 38), Pal.border, 14)
-            t.setTextColor(Pal.accent)
-        }
-    }
-
     private fun chip(text: String): TextView {
         val t = label(text, 13f, Pal.accent, true)
         t.gravity = Gravity.CENTER
         t.setPadding(dp(12), dp(8), dp(12), dp(8))
-        styleChip(t, false)
+        t.background = box(Pal.alpha(Pal.accent, 38), Pal.border, 14)
         return t
     }
 
@@ -695,39 +707,19 @@ class MainActivity : Activity() {
         return sw
     }
 
-    private fun chipGroup(labels: List<String>, perRow: Int, selected: Int, onPick: (Int) -> Unit): LinearLayout {
-        val col = LinearLayout(this)
-        col.orientation = LinearLayout.VERTICAL
-        val chips = ArrayList<TextView>()
-        var row = LinearLayout(this)
-        for (i in labels.indices) {
-            if (i % perRow == 0) {
-                row = LinearLayout(this)
-                row.orientation = LinearLayout.HORIZONTAL
-                col.addView(row, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
-                    topMargin = dp(6)
-                })
-            }
-            val c = chip(labels[i])
-            chips.add(c)
-            row.addView(c, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply {
-                rightMargin = dp(6)
-            })
-            c.setOnClickListener {
-                for (j in chips.indices) styleChip(chips[j], j == i)
-                onPick(i)
-            }
+    private fun dropdown(labels: List<String>, selected: Int, onPick: (Int) -> Unit): TextView {
+        val t = label((if (selected in labels.indices) labels[selected] else "—") + "  ▾", 14f, Pal.text, true)
+        t.setPadding(dp(14), dp(12), dp(14), dp(12))
+        t.background = box(Pal.field, Pal.border, 12)
+        t.setOnClickListener {
+            AlertDialog.Builder(this)
+                .setItems(labels.toTypedArray()) { _, which ->
+                    t.text = labels[which] + "  ▾"
+                    onPick(which)
+                }
+                .show()
         }
-        for (j in chips.indices) styleChip(chips[j], j == selected)
-        return col
-    }
-
-    private fun nearest(arr: FloatArray, v: Float): Int {
-        var best = 0
-        for (i in arr.indices) {
-            if (abs(arr[i] - v) < abs(arr[best] - v)) best = i
-        }
-        return best
+        return t
     }
 
     private fun lockLabel(ms: Long): String = when {
@@ -753,7 +745,6 @@ class MainActivity : Activity() {
         main.setPadding(dp(14), dp(10), dp(14), dp(10))
         mainLayout = main
 
-        // header
         val header = LinearLayout(this)
         header.orientation = LinearLayout.HORIZONTAL
         header.gravity = Gravity.CENTER_VERTICAL
@@ -781,7 +772,6 @@ class MainActivity : Activity() {
         header.addView(gearBtn, LinearLayout.LayoutParams(wc, wc).apply { leftMargin = dp(8) })
         main.addView(header, LinearLayout.LayoutParams(mp, wc))
 
-        // status
         statusPill = label("ONLINE • STANDBY", 11f, Pal.accent, true)
         statusPill.gravity = Gravity.CENTER
         statusPill.setPadding(dp(14), dp(5), dp(14), dp(5))
@@ -791,7 +781,6 @@ class MainActivity : Activity() {
             topMargin = dp(8)
         })
 
-        // reactor + controls
         topArea = LinearLayout(this)
         topArea.orientation = LinearLayout.VERTICAL
         topArea.gravity = Gravity.CENTER_HORIZONTAL
@@ -810,7 +799,6 @@ class MainActivity : Activity() {
         topArea.addView(controls, LinearLayout.LayoutParams(mp, wc).apply { topMargin = dp(4) })
         main.addView(topArea, LinearLayout.LayoutParams(mp, wc))
 
-        // chat terminal
         val chatPanel = LinearLayout(this)
         chatPanel.orientation = LinearLayout.VERTICAL
         chatPanel.background = box(Pal.panel, Pal.border, 20)
@@ -857,7 +845,6 @@ class MainActivity : Activity() {
         main.addView(chatPanel, LinearLayout.LayoutParams(mp, 0, 1f).apply { topMargin = dp(6) })
         rootFrame.addView(main, FrameLayout.LayoutParams(mp, mp))
 
-        // settings panel
         settingsScroll = ScrollView(this)
         settingsScroll.setBackgroundColor(Pal.bg)
         settingsScroll.visibility = View.GONE
@@ -867,7 +854,6 @@ class MainActivity : Activity() {
         settingsScroll.addView(settingsBox, ViewGroup.LayoutParams(mp, wc))
         rootFrame.addView(settingsScroll, FrameLayout.LayoutParams(mp, mp))
 
-        // history panel
         historyPanel = LinearLayout(this)
         historyPanel.orientation = LinearLayout.VERTICAL
         historyPanel.setBackgroundColor(Pal.bg)
@@ -897,7 +883,6 @@ class MainActivity : Activity() {
         historyPanel.addView(hs, LinearLayout.LayoutParams(mp, 0, 1f).apply { topMargin = dp(8) })
         rootFrame.addView(historyPanel, FrameLayout.LayoutParams(mp, mp))
 
-        // lock overlay
         lockOverlay = LinearLayout(this)
         lockOverlay.orientation = LinearLayout.VERTICAL
         lockOverlay.gravity = Gravity.CENTER
@@ -931,50 +916,54 @@ class MainActivity : Activity() {
         if (loadKey() == null) showPanel(PANEL_SETTINGS) else authenticate(REQ_SETTINGS)
     }
 
-    private fun closeSettings() {
-        if (loadKey() == null) {
-            toast("Save Gemini API key first")
-            return
-        }
-        val f = customModelField
-        if (f != null) {
-            val m = f.text.toString().trim()
+    private fun saveFields() {
+        val mf = modelField
+        if (mf != null) {
+            val m = mf.text.toString().trim()
             if (m.isNotEmpty()) prefs.edit().putString("model", m).apply()
         }
-        driveStatusLabel = null
-        driveConnectBtn = null
+        val nf = nameField
+        if (nf != null) {
+            val n = nf.text.toString().trim()
+            if (n.isNotEmpty()) prefs.edit().putString("owner", n).apply()
+        }
+        val tf = notesField
+        if (tf != null) {
+            notes.clear()
+            for (ln in tf.text.toString().split("\n")) {
+                val s = ln.trim()
+                if (s.isNotEmpty()) notes.add(s)
+            }
+            saveNotes()
+        }
+    }
+
+    private fun closeSettings() {
+        if (loadKey() == null) {
+            toast("पहले API key सेव करें")
+            return
+        }
+        saveFields()
+        modelField = null
+        nameField = null
+        notesField = null
+        driveLabelView = null
+        driveSync(true)
         showPanel(PANEL_NONE)
     }
 
-    private fun refreshDriveUi() {
-        val lbl = driveStatusLabel
-        val btn = driveConnectBtn
-        if (lbl != null) {
-            if (driveConnected) {
-                val who = driveEmail?.takeIf { it.isNotBlank() } ?: "Connected"
-                lbl.text = "DRIVE: CONNECTED ($who) • MEMORIES: ${longTermMemories.size}"
-                lbl.setTextColor(Pal.green)
-            } else {
-                lbl.text = "DRIVE: NOT CONNECTED"
-                lbl.setTextColor(Pal.amber)
-            }
-        }
-        if (btn != null) {
-            btn.text = if (driveConnected) "RECONNECT GOOGLE DRIVE" else "CONNECT GOOGLE DRIVE"
-        }
-    }
-
     private fun populateSettings() {
+        saveFields()
         settingsBox.removeAllViews()
-        driveStatusLabel = null
-        driveConnectBtn = null
         val mp = ViewGroup.LayoutParams.MATCH_PARENT
         val wc = ViewGroup.LayoutParams.WRAP_CONTENT
 
         fun add(v: View, top: Int) {
             settingsBox.addView(v, LinearLayout.LayoutParams(mp, wc).apply { topMargin = dp(top) })
         }
-        fun title(s: String): TextView = label(s, 11f, Pal.dim, true)
+        fun sec(s: String) {
+            add(label(s, 11f, Pal.dim, true), 22)
+        }
 
         val head = LinearLayout(this)
         head.orientation = LinearLayout.HORIZONTAL
@@ -985,8 +974,8 @@ class MainActivity : Activity() {
         head.addView(closeX)
         add(head, 0)
 
-        // API key
-        add(title("GEMINI API KEY"), 18)
+        // ---- API key
+        sec("GEMINI API KEY")
         val keyIn = EditText(this)
         keyIn.hint = "Paste API key"
         styleField(keyIn, true)
@@ -1004,127 +993,177 @@ class MainActivity : Activity() {
         saveB.setOnClickListener {
             val k = keyIn.text.toString().trim()
             if (k.length < 20) {
-                toast("Paste a complete API key")
+                toast("key पूरी चिपकाएँ")
                 return@setOnClickListener
             }
             try {
                 prefs.edit().putString("k", encrypt(k)).apply()
             } catch (e: Exception) {
-                toast("Failed to save key: " + e.message)
+                toast("सेव नहीं हुई: " + e.message)
                 return@setOnClickListener
             }
             keyIn.setText("")
             refreshKey()
-            toast("API key saved")
+            toast("Key सेव हो गई")
         }
         val delB = hudButton("DELETE KEY", false, Pal.red)
         delB.setOnClickListener {
             prefs.edit().remove("k").apply()
             refreshKey()
-            toast("API key deleted")
+            toast("Key मिटा दी गई")
         }
         keyRow.addView(saveB, LinearLayout.LayoutParams(0, wc, 1f))
         keyRow.addView(delB, LinearLayout.LayoutParams(0, wc, 1f).apply { leftMargin = dp(10) })
         add(keyRow, 10)
 
-        // model
-        add(title("MODEL"), 22)
+        // ---- model
+        sec("MODEL")
         val curModel = prefs.getString("model", DEFAULT_MODEL) ?: DEFAULT_MODEL
-        add(chipGroup(MODEL_OPTIONS, 2, MODEL_OPTIONS.indexOf(curModel)) {
-            prefs.edit().putString("model", MODEL_OPTIONS[it]).apply()
+        val ml = if (MODEL_OPTIONS.contains(curModel)) MODEL_OPTIONS else MODEL_OPTIONS + curModel
+        add(dropdown(ml, ml.indexOf(curModel)) {
+            prefs.edit().putString("model", ml[it]).apply()
             populateSettings()
-        }, 4)
+        }, 6)
         val cm = EditText(this)
-        cm.hint = "custom model name"
+        cm.hint = "or type a custom model name"
         styleField(cm, false)
         cm.setText(curModel)
-        customModelField = cm
+        modelField = cm
         add(cm, 8)
-        add(switchRow("Google Search (paid key required)", prefs.getBoolean("search", false)) { v ->
+        add(switchRow("Google Search (paid key चाहिए)", prefs.getBoolean("search", false)) { v ->
             prefs.edit().putBoolean("search", v).apply()
-        }, 14)
+        }, 12)
 
-        // appearance
-        add(title("APPEARANCE"), 26)
-        add(chipGroup(listOf("DARK", "LIGHT", "AUTO"), 3, prefs.getInt("mode", 0)) { setMode(it) }, 4)
-        add(chipGroup(Pal.accentNames, 3, prefs.getInt("accent", 0)) { setAccent(it) }, 8)
+        // ---- about you
+        sec("OWNER NAME")
+        val nm = EditText(this)
+        styleField(nm, false)
+        nm.setText(prefs.getString("owner", "Vikram"))
+        nameField = nm
+        add(nm, 6)
+        sec("MEMORY NOTES (one per line)")
+        val nt = EditText(this)
+        styleField(nt, false)
+        nt.inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_FLAG_MULTI_LINE
+        nt.minLines = 3
+        nt.gravity = Gravity.TOP
+        nt.setText(notes.joinToString("\n"))
+        notesField = nt
+        add(nt, 6)
+        add(label("Say: “याद रखो कि …” / “remember that …”", 10f, Pal.dim, false), 6)
 
-        // security
-        add(title("AUTO-LOCK AFTER: " + lockLabel(lockMs).uppercase()), 26)
+        // ---- appearance + lock
+        sec("THEME")
+        add(dropdown(listOf("Dark", "Light", "System"), prefs.getInt("mode", 0)) { setMode(it) }, 6)
+        sec("AUTO-LOCK AFTER")
         val lockOpts = longArrayOf(0L, 30000L, 60000L, 300000L, 900000L, -1L)
         var lockSel = -1
         for (i in lockOpts.indices) {
             if (lockOpts[i] == lockMs) lockSel = i
         }
-        add(chipGroup(listOf("INSTANT", "30 SEC", "1 MIN", "5 MIN", "15 MIN", "NEVER"), 3, lockSel) {
+        add(dropdown(listOf("Instant", "30 sec", "1 min", "5 min", "15 min", "Never"), lockSel) {
             setLock(lockOpts[it])
-            populateSettings()
-        }, 4)
-        add(label("Voice: “lock 5 minute” / “लॉक 10 मिनट कर दो”", 10f, Pal.dim, false), 8)
+        }, 6)
+        add(label("Voice: “lock 5 minute” / “लॉक 10 मिनट कर दो”", 10f, Pal.dim, false), 6)
 
-        // voice
-        add(title("VOICE INPUT LANGUAGE"), 26)
-        add(chipGroup(listOf("HINDI (hi-IN)", "ENGLISH (en-IN)"), 2, if (langTag == "hi-IN") 0 else 1) {
+        // ---- voice
+        sec("VOICE INPUT LANGUAGE")
+        add(dropdown(listOf("Hindi (hi-IN)", "English (en-IN)"), if (langTag == "hi-IN") 0 else 1) {
             langTag = if (it == 0) "hi-IN" else "en-IN"
             prefs.edit().putString("lang", langTag).apply()
             langBtn.text = if (it == 0) "HI" else "EN"
-            populateSettings()
-        }, 4)
-        add(title("VOICE TONE"), 20)
-        val pitchVals = floatArrayOf(0.75f, 0.85f, 1.0f, 1.2f)
-        add(chipGroup(listOf("DEEP", "MALE", "NORMAL", "HIGH"), 4, nearest(pitchVals, prefs.getFloat("tts_pitch", 0.85f))) {
-            prefs.edit().putFloat("tts_pitch", pitchVals[it]).apply()
-        }, 4)
-        add(title("SPEAKING SPEED"), 16)
+        }, 6)
+        sec("VOICE (reply)")
+        add(dropdown(VOICE_LABELS, prefs.getInt("voice", 3)) {
+            prefs.edit().putInt("voice", it).apply()
+            ttsBlocked = false
+            speak(if (langTag == "hi-IN") "नमस्ते, मैं विकी हूँ। आपकी सेवा में हाज़िर।" else "Hello, I am Vicky, at your service.")
+        }, 6)
+        sec("SPEAKING SPEED")
         val rateVals = floatArrayOf(0.8f, 0.92f, 1.0f, 1.2f)
-        add(chipGroup(listOf("SLOW", "CALM", "NORMAL", "FAST"), 4, nearest(rateVals, prefs.getFloat("tts_rate", 0.92f))) {
-            prefs.edit().putFloat("tts_rate", rateVals[it]).apply()
-        }, 4)
-        val hindiLang = langTag == "hi-IN"
-        val vs = voiceList(hindiLang)
-        if (vs.isNotEmpty()) {
-            add(title("VOICE PICKER (tap to hear)"), 16)
-            val vkey = if (hindiLang) "voice_hi" else "voice_en"
-            val saved = prefs.getString(vkey, null)
-            val labels = ArrayList<String>()
-            labels.add("DEFAULT")
-            for (i in vs.indices) labels.add("VOICE " + (i + 1))
-            var vsel = 0
-            for (i in vs.indices) {
-                if (vs[i].name == saved) vsel = i + 1
-            }
-            add(chipGroup(labels, 3, vsel) { idx ->
-                if (idx == 0) {
-                    prefs.edit().remove(vkey).apply()
-                } else {
-                    prefs.edit().putString(vkey, vs[idx - 1].name).apply()
-                }
-                speak(if (hindiLang) "नमस्ते, मैं विकी हूँ।" else "Hello, I am Vicky.")
-            }, 4)
+        var rateSel = 1
+        for (i in rateVals.indices) {
+            if (abs(rateVals[i] - prefs.getFloat("tts_rate", 0.92f)) < 0.02f) rateSel = i
         }
+        add(dropdown(listOf("Slow", "Calm", "Normal", "Fast"), rateSel) {
+            prefs.edit().putFloat("tts_rate", rateVals[it]).apply()
+        }, 6)
+        sec("PHONE VOICE TONE")
+        val pitchVals = floatArrayOf(0.75f, 0.85f, 1.0f, 1.2f)
+        var pitchSel = 1
+        for (i in pitchVals.indices) {
+            if (abs(pitchVals[i] - prefs.getFloat("tts_pitch", 0.85f)) < 0.02f) pitchSel = i
+        }
+        add(dropdown(listOf("Deep", "Male", "Normal", "High"), pitchSel) {
+            prefs.edit().putFloat("tts_pitch", pitchVals[it]).apply()
+        }, 6)
         add(switchRow("Continuous voice (always listen)", prefs.getBoolean("conv", false)) { v ->
             prefs.edit().putBoolean("conv", v).apply()
-        }, 18)
+        }, 16)
         add(switchRow("Speak typed replies too", prefs.getBoolean("speak_typed", false)) { v ->
             prefs.edit().putBoolean("speak_typed", v).apply()
         }, 6)
 
-        // privacy & drive memory
-        add(title("PRIVACY & GOOGLE DRIVE MEMORY"), 26)
+        // ---- youtube key
+        sec("YOUTUBE API KEY (optional, for auto-play)")
+        val ytIn = EditText(this)
+        ytIn.hint = "Paste YouTube Data API key"
+        styleField(ytIn, true)
+        add(ytIn, 6)
+        val ytStatus = label("", 11f, Pal.green, false)
+        fun refreshYt() {
+            val k = loadYtKey()
+            ytStatus.text = if (k == null) "YOUTUBE KEY: NOT SET" else "YOUTUBE KEY: ••••" + k.takeLast(4)
+        }
+        refreshYt()
+        add(ytStatus, 6)
+        val ytSave = hudButton("SAVE YOUTUBE KEY", false, Pal.accent)
+        ytSave.setOnClickListener {
+            val k = ytIn.text.toString().trim()
+            if (k.length < 20) {
+                toast("key पूरी चिपकाएँ")
+                return@setOnClickListener
+            }
+            prefs.edit().putString("yt", encrypt(k)).apply()
+            ytIn.setText("")
+            refreshYt()
+        }
+        add(ytSave, 8)
+
+        // ---- drive
+        sec("GOOGLE DRIVE MEMORY")
+        val connected = prefs.getBoolean("drive_on", false)
+        val dl = label(driveMsg, 11f, if (connected) Pal.green else Pal.amber, true)
+        driveLabelView = dl
+        add(dl, 6)
+        if (connected) {
+            val syncB = hudButton("SYNC NOW", false, Pal.accent)
+            syncB.setOnClickListener { driveSync(true) }
+            add(syncB, 8)
+            val offB = hudButton("DISCONNECT DRIVE", false, Pal.red)
+            offB.setOnClickListener {
+                prefs.edit().putBoolean("drive_on", false).apply()
+                driveMsg = "DRIVE: NOT CONNECTED"
+                populateSettings()
+            }
+            add(offB, 8)
+        } else {
+            val conB = hudButton("CONNECT GOOGLE DRIVE", false, Pal.accent)
+            conB.setOnClickListener { connectDrive() }
+            add(conB, 8)
+        }
+        val diag = label("APP: " + packageName + "\nSHA-1: " + signatureSha1(), 10f, Pal.dim, false)
+        diag.setTextIsSelectable(true)
+        add(diag, 8)
+
+        // ---- privacy
+        sec("PRIVACY")
         val hb = hudButton("VIEW HISTORY (" + hist.size + ")", false, Pal.accent)
         hb.setOnClickListener { showPanel(PANEL_HISTORY) }
         add(hb, 6)
-        val dStatus = label("", 11f, Pal.amber, true)
-        driveStatusLabel = dStatus
-        add(dStatus, 10)
-        val drb = hudButton("CONNECT GOOGLE DRIVE", false, Pal.accent)
-        driveConnectBtn = drb
-        drb.setOnClickListener { connectGoogleDrive() }
-        add(drb, 6)
-        refreshDriveUi()
         val gb = hudButton("ENTER GUEST MODE", false, Pal.gold)
         gb.setOnClickListener { enterGuest() }
-        add(gb, 12)
+        add(gb, 10)
         val done = hudButton("DONE", true, Pal.accent)
         done.setOnClickListener { closeSettings() }
         add(done, 26)
@@ -1239,7 +1278,7 @@ class MainActivity : Activity() {
         return frame
     }
 
-    // ================= lock / guest / drive =================
+    // ================= lock / guest =================
 
     private fun refreshLockUi() {
         lockOverlay.visibility = if (unlocked || guest || lockMs < 0L) View.GONE else View.VISIBLE
@@ -1253,11 +1292,11 @@ class MainActivity : Activity() {
     private fun authenticate(req: Int) {
         val km = getSystemService(Context.KEYGUARD_SERVICE) as KeyguardManager
         if (!km.isDeviceSecure) {
-            if (req == REQ_UNLOCK) toast("Set device PIN/biometric to lock VICKY")
+            if (req == REQ_UNLOCK) toast("फ़ोन में PIN/फ़िंगरप्रिंट लगाएँ, वरना VICKY लॉक नहीं होगा")
             onAuthOk(req)
             return
         }
-        val i = km.createConfirmDeviceCredentialIntent("VICKY", "Verify your identity")
+        val i = km.createConfirmDeviceCredentialIntent("VICKY", "पहचान की पुष्टि करें")
         if (i == null) {
             onAuthOk(req)
             return
@@ -1268,41 +1307,22 @@ class MainActivity : Activity() {
 
     override fun onActivityResult(requestCode: Int, resultCode: Int, data: Intent?) {
         super.onActivityResult(requestCode, resultCode, data)
-        if (requestCode == REQ_DRIVE_SIGNIN) {
-            authInProgress = false
-            skipNextLock = true
-            if (guest) return
-            val task = GoogleSignIn.getSignedInAccountFromIntent(data)
-            try {
-                val acc = task.getResult(ApiException::class.java)
-                val email = acc?.email
-                setDriveConnectionState(true, email)
-                syncDriveMemory(createIfMissing = true, showFeedback = true)
-            } catch (e: ApiException) {
-                setDriveConnectionState(false, null)
-                val code = e.statusCode
-                val msg = e.statusMessage ?: e.message ?: "Unknown error"
-                toast("Google Drive sign-in failed (code $code): $msg")
-            } catch (e: Exception) {
-                setDriveConnectionState(false, null)
-                toast("Google Drive sign-in error: ${e.message ?: "Unknown error"}")
-            }
-            return
-        }
-        if (requestCode == REQ_DRIVE_CONSENT) {
-            authInProgress = false
-            skipNextLock = true
-            if (resultCode == RESULT_OK && !guest) {
-                syncDriveMemory(createIfMissing = true, showFeedback = true)
-            } else {
-                toast("Google Drive permission not granted")
-            }
-            return
-        }
         if (requestCode == REQ_UNLOCK || requestCode == REQ_SETTINGS || requestCode == REQ_HOST) {
             authInProgress = false
             skipNextLock = true
             if (resultCode == RESULT_OK) onAuthOk(requestCode)
+        } else if (requestCode == REQ_DRIVE) {
+            skipNextLock = true
+            if (resultCode == RESULT_OK) {
+                try {
+                    Identity.getAuthorizationClient(this).getAuthorizationResultFromIntent(data)
+                    driveConnected()
+                } catch (e: Exception) {
+                    driveFailed(e)
+                }
+            } else {
+                toast("Drive की अनुमति नहीं दी गई")
+            }
         }
     }
 
@@ -1310,7 +1330,7 @@ class MainActivity : Activity() {
         if (req == REQ_UNLOCK) {
             unlocked = true
             refreshLockUi()
-            if (!guest && loadKey() == null) showPanel(PANEL_SETTINGS)
+            if (!guest && loadKey() == null) showPanel(PANEL_SETTINGS) else driveSync(false)
         } else if (req == REQ_SETTINGS) {
             showPanel(PANEL_SETTINGS)
         } else if (req == REQ_HOST) {
@@ -1333,289 +1353,9 @@ class MainActivity : Activity() {
         prefs.edit().putBoolean("guest", false).apply()
         unlocked = true
         clearChat()
+        restoreContext()
         applyMode()
         refreshLockUi()
-        refreshExistingDriveAccount(silent = true)
-    }
-
-    private fun setDriveConnectionState(connected: Boolean, email: String?) {
-        driveConnected = connected
-        driveEmail = email
-        prefs.edit()
-            .putBoolean("drive_connected", connected)
-            .putString("drive_email", email)
-            .apply()
-        runOnUiThread { refreshDriveUi() }
-    }
-
-    private fun refreshExistingDriveAccount(silent: Boolean) {
-        if (guest) return
-        val acc = GoogleSignIn.getLastSignedInAccount(this)
-        if (acc != null) {
-            setDriveConnectionState(true, acc.email ?: driveEmail)
-            syncDriveMemory(createIfMissing = true, showFeedback = !silent)
-        } else if (driveConnected) {
-            setDriveConnectionState(false, null)
-        }
-    }
-
-    private fun connectGoogleDrive() {
-        if (guest) {
-            toast("Google Drive is disabled in Guest Mode")
-            return
-        }
-        val gso = GoogleSignInOptions.Builder(GoogleSignInOptions.DEFAULT_SIGN_IN)
-            .requestEmail()
-            .requestScopes(Scope("https://www.googleapis.com/auth/drive.file"))
-            .build()
-        val client = GoogleSignIn.getClient(this, gso)
-        authInProgress = true
-        skipNextLock = true
-        startActivityForResult(client.signInIntent, REQ_DRIVE_SIGNIN)
-    }
-
-    private sealed class TokenResult {
-        data class Ok(val token: String, val email: String?) : TokenResult()
-        data class NeedConsent(val intent: Intent) : TokenResult()
-        data class Fail(val reason: String) : TokenResult()
-    }
-
-    private fun acquireDriveToken(): TokenResult {
-        if (guest) return TokenResult.Fail("Guest Mode active")
-        val account = GoogleSignIn.getLastSignedInAccount(this)
-            ?: return TokenResult.Fail("No signed-in Google account")
-        val androidAccount = account.account
-            ?: return TokenResult.Fail("Google account details missing")
-        return try {
-            val token = GoogleAuthUtil.getToken(
-                this,
-                androidAccount,
-                "oauth2:https://www.googleapis.com/auth/drive.file"
-            )
-            if (token.isNullOrBlank()) {
-                TokenResult.Fail("Empty Drive access token")
-            } else {
-                TokenResult.Ok(token, account.email)
-            }
-        } catch (e: UserRecoverableAuthException) {
-            val intent = e.intent
-            if (intent != null) {
-                TokenResult.NeedConsent(intent)
-            } else {
-                TokenResult.Fail("Google Drive permission required")
-            }
-        } catch (e: Exception) {
-            TokenResult.Fail(e.message ?: e.javaClass.simpleName)
-        }
-    }
-
-    private fun buildMemoryJson(): String {
-        val root = JSONObject()
-        root.put("assistant_name", "VICKY")
-        root.put("creator", "Vikram")
-        root.put("user_name", "Vikram")
-        root.put("updated_at", SimpleDateFormat("yyyy-MM-dd HH:mm:ss", Locale.ENGLISH).format(Date()))
-        val arr = JSONArray()
-        for (m in longTermMemories) arr.put(m)
-        root.put("memories", arr)
-        return root.toString(2)
-    }
-
-    private fun parseMemoryJson(jsonText: String) {
-        longTermMemories.clear()
-        try {
-            val root = JSONObject(jsonText)
-            val arr = root.optJSONArray("memories") ?: return
-            for (i in 0 until arr.length()) {
-                val item = arr.optString(i).trim()
-                if (item.isNotEmpty() && !longTermMemories.contains(item)) {
-                    longTermMemories.add(item)
-                }
-            }
-        } catch (_: Exception) {
-        }
-    }
-
-    private fun findDriveMemoryFileId(token: String): Pair<String?, String?> {
-        val q = URLEncoder.encode("name='$DRIVE_FILE_NAME' and trashed=false", "UTF-8")
-        val conn = URL("https://www.googleapis.com/drive/v3/files?q=$q&fields=files(id,name)").openConnection() as HttpURLConnection
-        conn.requestMethod = "GET"
-        conn.connectTimeout = 20000
-        conn.readTimeout = 20000
-        conn.setRequestProperty("Authorization", "Bearer $token")
-        val code = conn.responseCode
-        val bodyText = (if (code in 200..299) conn.inputStream else conn.errorStream)
-            ?.bufferedReader(Charsets.UTF_8)?.use { it.readText() } ?: ""
-        if (code !in 200..299) {
-            return Pair(null, "Drive lookup failed (HTTP $code): ${bodyText.take(120)}")
-        }
-        val files = JSONObject(bodyText).optJSONArray("files")
-        val id = if (files != null && files.length() > 0) files.getJSONObject(0).optString("id", null) else null
-        return Pair(id, null)
-    }
-
-    private fun uploadDriveMemory(token: String, existingFileId: String?): String? {
-        val boundary = "===vicky_boundary==="
-        val metadata = JSONObject().apply {
-            put("name", DRIVE_FILE_NAME)
-            if (existingFileId == null) put("mimeType", "application/json")
-        }.toString()
-        val content = buildMemoryJson()
-        val payload = buildString {
-            append("--$boundary\r\n")
-            append("Content-Type: application/json; charset=UTF-8\r\n\r\n")
-            append(metadata).append("\r\n")
-            append("--$boundary\r\n")
-            append("Content-Type: application/json; charset=UTF-8\r\n\r\n")
-            append(content).append("\r\n")
-            append("--$boundary--\r\n")
-        }
-        val url = if (existingFileId != null) {
-            "https://www.googleapis.com/upload/drive/v3/files/$existingFileId?uploadType=multipart"
-        } else {
-            "https://www.googleapis.com/upload/drive/v3/files?uploadType=multipart"
-        }
-        val conn = URL(url).openConnection() as HttpURLConnection
-        conn.requestMethod = if (existingFileId != null) "PATCH" else "POST"
-        conn.connectTimeout = 20000
-        conn.readTimeout = 20000
-        conn.setRequestProperty("Authorization", "Bearer $token")
-        conn.setRequestProperty("Content-Type", "multipart/related; boundary=$boundary")
-        conn.doOutput = true
-        conn.outputStream.use { it.write(payload.toByteArray(Charsets.UTF_8)) }
-        val code = conn.responseCode
-        val errText = if (code !in 200..299) {
-            conn.errorStream?.bufferedReader(Charsets.UTF_8)?.use { it.readText() } ?: ""
-        } else {
-            ""
-        }
-        return if (code in 200..299) null else "Drive upload failed (HTTP $code): ${errText.take(120)}"
-    }
-
-    private fun syncDriveMemory(createIfMissing: Boolean, showFeedback: Boolean) {
-        if (guest) return
-        Thread {
-            when (val tok = acquireDriveToken()) {
-                is TokenResult.NeedConsent -> {
-                    runOnUiThread {
-                        authInProgress = true
-                        skipNextLock = true
-                        startActivityForResult(tok.intent, REQ_DRIVE_CONSENT)
-                    }
-                }
-                is TokenResult.Fail -> {
-                    setDriveConnectionState(false, null)
-                    if (showFeedback) {
-                        runOnUiThread { toast("Google Drive sync failed: ${tok.reason}") }
-                    }
-                }
-                is TokenResult.Ok -> {
-                    setDriveConnectionState(true, tok.email ?: driveEmail)
-                    val (fileId, findErr) = findDriveMemoryFileId(tok.token)
-                    if (findErr != null) {
-                        if (showFeedback) runOnUiThread { toast(findErr) }
-                        return@Thread
-                    }
-                    if (fileId != null) {
-                        val dlConn = URL("https://www.googleapis.com/drive/v3/files/$fileId?alt=media").openConnection() as HttpURLConnection
-                        dlConn.requestMethod = "GET"
-                        dlConn.connectTimeout = 20000
-                        dlConn.readTimeout = 20000
-                        dlConn.setRequestProperty("Authorization", "Bearer ${tok.token}")
-                        val code = dlConn.responseCode
-                        if (code in 200..299) {
-                            val txt = dlConn.inputStream.bufferedReader(Charsets.UTF_8).use { it.readText() }
-                            parseMemoryJson(txt)
-                            runOnUiThread {
-                                refreshDriveUi()
-                                if (showFeedback) toast("Loaded $DRIVE_FILE_NAME from Drive (${longTermMemories.size} memories)")
-                            }
-                        } else if (showFeedback) {
-                            runOnUiThread { toast("Failed to read Drive file (HTTP $code)") }
-                        }
-                    } else if (createIfMissing) {
-                        val upErr = uploadDriveMemory(tok.token, null)
-                        runOnUiThread {
-                            refreshDriveUi()
-                            if (showFeedback) {
-                                if (upErr == null) toast("Created $DRIVE_FILE_NAME on Google Drive")
-                                else toast(upErr)
-                            }
-                        }
-                    }
-                }
-            }
-        }.start()
-    }
-
-    private fun loadDriveMemory() {
-        syncDriveMemory(createIfMissing = true, showFeedback = false)
-    }
-
-    private fun saveLongTermMemory(note: String, showFeedback: Boolean = true) {
-        if (guest) return
-        val cleanNote = note.trim()
-        if (cleanNote.isEmpty()) return
-        if (!longTermMemories.contains(cleanNote)) {
-            longTermMemories.add(cleanNote)
-            if (longTermMemories.size > 100) longTermMemories.removeAt(0)
-        }
-        runOnUiThread { refreshDriveUi() }
-        Thread {
-            when (val tok = acquireDriveToken()) {
-                is TokenResult.NeedConsent -> {
-                    runOnUiThread {
-                        authInProgress = true
-                        skipNextLock = true
-                        startActivityForResult(tok.intent, REQ_DRIVE_CONSENT)
-                    }
-                }
-                is TokenResult.Fail -> {
-                    setDriveConnectionState(false, null)
-                    if (showFeedback) {
-                        runOnUiThread { toast("Google Drive save failed: ${tok.reason}") }
-                    }
-                }
-                is TokenResult.Ok -> {
-                    setDriveConnectionState(true, tok.email ?: driveEmail)
-                    val (fileId, findErr) = findDriveMemoryFileId(tok.token)
-                    if (findErr != null) {
-                        if (showFeedback) runOnUiThread { toast(findErr) }
-                        return@Thread
-                    }
-                    val upErr = uploadDriveMemory(tok.token, fileId)
-                    runOnUiThread {
-                        refreshDriveUi()
-                        if (showFeedback) {
-                            if (upErr == null) toast("Saved to Drive: $cleanNote")
-                            else toast(upErr)
-                        }
-                    }
-                }
-            }
-        }.start()
-    }
-
-    private fun extractMemoryToSave(raw: String): String? {
-        val trimmed = raw.trim()
-        val prefixes = listOf(
-            "याद रखो कि ", "याद रखो ", "यह याद रखो कि ", "यह याद रखो ",
-            "सेव कर लो कि ", "सेव कर लो ", "मेमोरी में सेव करो ", "मेमोरी में रखो ",
-            "remember that ", "remember "
-        )
-        val lower = trimmed.lowercase(Locale.ROOT)
-        for (p in prefixes) {
-            if (lower.startsWith(p.lowercase(Locale.ROOT))) {
-                val rest = trimmed.substring(p.length).trim()
-                if (rest.isNotEmpty()) return rest
-            }
-        }
-        return null
-    }
-
-    private fun memoryContextBlock(): String {
-        if (guest || longTermMemories.isEmpty()) return ""
-        return "\nSaved long-term memory for Vikram:\n- " + longTermMemories.joinToString("\n- ")
     }
 
     private fun applyMode() {
@@ -1667,15 +1407,25 @@ class MainActivity : Activity() {
         }
     }
 
+    private fun stopSpeakingQuiet() {
+        speakToken++
+        tts?.stop()
+        try {
+            audioTrack?.stop()
+        } catch (e: Exception) {
+        }
+    }
+
     private fun stopEverything() {
+        typeToken++
         recognizer?.cancel()
         listening = false
-        tts?.stop()
+        stopSpeakingQuiet()
         if (sendBusy) setState(ST_THINK) else setState(ST_IDLE)
     }
 
     private fun stopSpeaking() {
-        tts?.stop()
+        stopSpeakingQuiet()
         if (state == ST_SPEAK) setState(ST_IDLE)
     }
 
@@ -1719,11 +1469,40 @@ class MainActivity : Activity() {
         addBubble(text, isUser)
     }
 
+    private fun typeInto(tv: TextView, full: String) {
+        val tk = ++typeToken
+        val step = maxOf(1, full.length / 300)
+        var idx = 0
+        val r = object : Runnable {
+            override fun run() {
+                if (tk != typeToken) {
+                    tv.text = full
+                    return
+                }
+                idx = minOf(full.length, idx + step)
+                tv.text = full.substring(0, idx)
+                scroll.post { scroll.fullScroll(View.FOCUS_DOWN) }
+                if (idx < full.length) tv.postDelayed(this, 18)
+            }
+        }
+        tv.post(r)
+    }
+
     private fun clearChat() {
         if (sendBusy) return
+        typeToken++
         chatBox.removeAllViews()
         shown.clear()
         history.clear()
+    }
+
+    private fun restoreContext() {
+        history.clear()
+        val from = maxOf(0, hist.size - 6)
+        for (i in from until hist.size) {
+            history.add(Pair(true, hist[i].q))
+            history.add(Pair(false, hist[i].a))
+        }
     }
 
     private fun sendTyped() {
@@ -1746,23 +1525,6 @@ class MainActivity : Activity() {
         stopSpeaking()
         mood = 0
         addMsg(true, q)
-
-        if (!guest) {
-            val memNote = extractMemoryToSave(q)
-            if (memNote != null) {
-                saveLongTermMemory(memNote, showFeedback = true)
-                val hi = q.any { it in '\u0900'..'\u097F' }
-                val reply = if (hi) {
-                    "यह बात Google Drive की मेमोरी में सेव कर ली है: $memNote"
-                } else {
-                    "Saved to Google Drive memory: $memNote"
-                }
-                addMsg(false, reply)
-                if (fromVoice) speak(reply) else setState(ST_IDLE)
-                return
-            }
-        }
-
         val local = localCommand(q)
         if (local != null) {
             addMsg(false, local)
@@ -1786,30 +1548,41 @@ class MainActivity : Activity() {
                 failed = true
                 "⚠️ " + friendly(e)
             }
-            runOnUiThread {
-                val shownText = clean(reply)
-                waiting.text = shownText
-                shown.add(Pair(false, shownText))
-                if (failed) {
-                    history.removeAt(history.size - 1)
-                } else {
-                    history.add(Pair(false, reply))
-                    if (!guest) {
-                        hist.add(HistEntry(System.currentTimeMillis(), q, shownText))
-                        while (hist.size > 300) hist.removeAt(0)
-                        saveHist()
-                    }
-                }
-                mood = moodOf(shownText)
-                sendBusy = false
-                scroll.post { scroll.fullScroll(View.FOCUS_DOWN) }
-                val speakIt = !failed && (fromVoice || prefs.getBoolean("speak_typed", false))
-                if (speakIt) speak(shownText) else setState(ST_IDLE)
-            }
+            runOnUiThread { finishReply(waiting, q, reply, failed, fromVoice) }
         }.start()
     }
 
-    // ================= local voice / text commands =================
+    private fun finishReply(waiting: TextView, q: String, reply: String, failed: Boolean, fromVoice: Boolean) {
+        sendBusy = false
+        var shownText: String
+        var actions: List<JSONObject> = emptyList()
+        if (failed) {
+            shownText = reply
+            history.removeAt(history.size - 1)
+        } else {
+            val ex = extractActions(reply)
+            actions = ex.second
+            shownText = clean(ex.first)
+            if (shownText.isEmpty()) shownText = "✓"
+            history.add(Pair(false, ex.first))
+            if (!guest) {
+                hist.add(HistEntry(System.currentTimeMillis(), q, shownText))
+                while (hist.size > 300) hist.removeAt(0)
+                saveHist()
+                driveSync(true)
+            }
+        }
+        shown.add(Pair(false, shownText))
+        mood = moodOf(shownText)
+        typeInto(waiting, shownText)
+        val speakIt = !failed && shownText != "✓" && (fromVoice || prefs.getBoolean("speak_typed", false))
+        if (speakIt) speak(shownText) else setState(ST_IDLE)
+        if (!guest) {
+            for (a in actions) runAction(a)
+        }
+    }
+
+    // ================= local commands =================
 
     private fun normalize(s: String): String {
         val sb = StringBuilder()
@@ -1856,11 +1629,29 @@ class MainActivity : Activity() {
     }
 
     private fun localCommand(raw: String): String? {
-        val t = normalize(raw)
-        val tokens = t.split(Regex("[\\s,.।!?\"“”']+")).filter { it.isNotEmpty() }
-        if (tokens.isEmpty() || tokens.size > 10) return null
+        val t = normalize(raw).trim()
         val hi = raw.any { it in '\u0900'..'\u097F' }
         fun r(h: String, e: String): String = if (hi) h else e
+
+        if (!guest) {
+            val starts = listOf("remember that ", "remember ", "याद रखो कि ", "याद रखो ", "yaad rakho ")
+            for (p in starts) {
+                if (t.startsWith(p) && t.length > p.length + 2) {
+                    addNote(raw.trim().substring(p.length).trim())
+                    return r("ठीक है, याद रख लिया।", "Noted. I will remember that.")
+                }
+            }
+            val ends = listOf("याद रखो", "याद रखना", "yaad rakho", "remember this")
+            for (p in ends) {
+                if (t.endsWith(p) && t.length > p.length + 4) {
+                    addNote(raw.trim().substring(0, raw.trim().length - p.length).trim())
+                    return r("ठीक है, याद रख लिया।", "Noted. I will remember that.")
+                }
+            }
+        }
+
+        val tokens = t.split(Regex("[\\s,.।!?\"“”']+")).filter { it.isNotEmpty() }
+        if (tokens.isEmpty() || tokens.size > 10) return null
 
         if (isTimeQuery(t)) {
             val now = Date()
@@ -1871,9 +1662,7 @@ class MainActivity : Activity() {
         }
 
         if (guest) {
-            if (t.contains("main mode") || t.contains("owner mode") || t.contains("मेन मोड") ||
-                t.contains("main में") || t.contains("मैन मोड") || t.contains("host mode")
-            ) {
+            if (tokens.any { it in MAIN_W } && tokens.any { it in MODE_W }) {
                 authenticate(REQ_HOST)
                 return r("मुख्य मोड के लिए PIN/फ़िंगरप्रिंट लगाइए।", "Please verify with PIN or fingerprint for main mode.")
             }
@@ -1886,7 +1675,7 @@ class MainActivity : Activity() {
             clearChat()
             return r("हिस्ट्री मिटा दी गई।", "History deleted.")
         }
-        if (t.contains("guest mode") || t.contains("गेस्ट मोड") || t.contains("guest मोड")) {
+        if (tokens.any { it in GUEST_W } && tokens.any { it in MODE_W }) {
             enterGuest()
             return r("गेस्ट मोड चालू। वापस जाने के लिए HOST दबाएँ।", "Guest mode on. Tap HOST to return.")
         }
@@ -1897,14 +1686,6 @@ class MainActivity : Activity() {
         if (t.contains("light mode") || t.contains("लाइट मोड") || t.contains("light theme")) {
             setMode(1)
             return r("लाइट मोड चालू।", "Light mode on.")
-        }
-        if (tokens.any { it in THEME_W }) {
-            for (i in COLOR_W.indices) {
-                if (tokens.any { it in COLOR_W[i] }) {
-                    setAccent(i)
-                    return r("थीम बदल दी।", "Theme changed.")
-                }
-            }
         }
         if (tokens.any { it == "lock" || it == "लॉक" }) {
             val ms = parseLock(tokens)
@@ -1917,6 +1698,177 @@ class MainActivity : Activity() {
             }
         }
         return null
+    }
+
+    // ================= phone actions =================
+
+    private fun extractActions(reply: String): Pair<String, List<JSONObject>> {
+        val acts = ArrayList<JSONObject>()
+        val cleaned = ACTION_RE.replace(reply) { m ->
+            try {
+                acts.add(JSONObject(m.groupValues[1]))
+            } catch (e: Exception) {
+            }
+            ""
+        }
+        return Pair(cleaned.trim(), acts)
+    }
+
+    private fun startSafe(i: Intent): Boolean {
+        return try {
+            startActivity(i)
+            true
+        } catch (e: Exception) {
+            toast("यह काम इस फ़ोन पर नहीं हो पाया")
+            false
+        }
+    }
+
+    private fun armSkip() {
+        skipNextLock = true
+        window.decorView.postDelayed({ skipNextLock = false }, 3000)
+    }
+
+    private fun runAction(o: JSONObject) {
+        when (o.optString("a")) {
+            "alarm" -> setAlarm(o.optInt("h", -1), o.optInt("m", 0), o.optString("label", "VICKY"))
+            "timer" -> setTimer(o.optInt("sec", 0), o.optString("label", "VICKY"))
+            "reminder" -> setReminder(o.optString("title", "Reminder"), o.optString("iso", ""))
+            "youtube" -> openYoutube(o.optString("q", ""), o.optBoolean("play", true))
+            "open_app" -> {
+                if (!openApp(o.optString("name", ""))) toast("ऐप नहीं मिला: " + o.optString("name", ""))
+            }
+            "call" -> startSafe(Intent(Intent.ACTION_DIAL, Uri.parse("tel:" + Uri.encode(o.optString("number", "")))))
+            "maps" -> startSafe(Intent(Intent.ACTION_VIEW, Uri.parse("geo:0,0?q=" + Uri.encode(o.optString("q", "")))))
+            "web" -> startSafe(Intent(Intent.ACTION_VIEW, Uri.parse("https://www.google.com/search?q=" + Uri.encode(o.optString("q", "")))))
+            "guest" -> {
+                if (!guest) enterGuest()
+            }
+            "dark" -> setMode(if (o.optBoolean("on", true)) 0 else 1)
+            "lock" -> {
+                val s = o.optLong("sec", 60L)
+                if (s in 0L..86400L) setLock(s * 1000L)
+            }
+            "remember" -> addNote(o.optString("text", ""))
+        }
+    }
+
+    private fun setAlarm(h: Int, m: Int, label: String) {
+        if (h < 0 || h > 23 || m < 0 || m > 59) {
+            toast("अलार्म का समय समझ नहीं आया")
+            return
+        }
+        val i = Intent(AlarmClock.ACTION_SET_ALARM)
+        i.putExtra(AlarmClock.EXTRA_HOUR, h)
+        i.putExtra(AlarmClock.EXTRA_MINUTES, m)
+        i.putExtra(AlarmClock.EXTRA_MESSAGE, label)
+        i.putExtra(AlarmClock.EXTRA_SKIP_UI, true)
+        armSkip()
+        if (startSafe(i)) toast("⏰ " + String.format(Locale.US, "%02d:%02d", h, m) + " — " + label)
+    }
+
+    private fun setTimer(sec: Int, label: String) {
+        if (sec <= 0) {
+            toast("टाइमर का समय समझ नहीं आया")
+            return
+        }
+        val i = Intent(AlarmClock.ACTION_SET_TIMER)
+        i.putExtra(AlarmClock.EXTRA_LENGTH, sec)
+        i.putExtra(AlarmClock.EXTRA_MESSAGE, label)
+        i.putExtra(AlarmClock.EXTRA_SKIP_UI, true)
+        armSkip()
+        if (startSafe(i)) toast("⏳ " + (sec / 60) + " min " + (sec % 60) + " sec — " + label)
+    }
+
+    private fun setReminder(title: String, iso: String) {
+        val f = SimpleDateFormat("yyyy-MM-dd'T'HH:mm", Locale.US)
+        val d = try {
+            f.parse(iso)
+        } catch (e: Exception) {
+            null
+        }
+        if (d == null) {
+            toast("रिमाइंडर का समय समझ नहीं आया")
+            return
+        }
+        val diff = d.time - System.currentTimeMillis()
+        if (diff <= 0L) {
+            toast("यह समय बीत चुका है")
+            return
+        }
+        if (diff < 23L * 3600000L) {
+            val cal = Calendar.getInstance()
+            cal.time = d
+            setAlarm(cal.get(Calendar.HOUR_OF_DAY), cal.get(Calendar.MINUTE), title)
+        } else {
+            val i = Intent(Intent.ACTION_INSERT)
+            i.data = CalendarContract.Events.CONTENT_URI
+            i.putExtra(CalendarContract.Events.TITLE, title)
+            i.putExtra(CalendarContract.EXTRA_EVENT_BEGIN_TIME, d.time)
+            i.putExtra(CalendarContract.EXTRA_EVENT_END_TIME, d.time + 1800000L)
+            startSafe(i)
+        }
+    }
+
+    private fun openYoutube(q: String, play: Boolean) {
+        if (q.isBlank()) {
+            openApp("youtube")
+            return
+        }
+        val yt = loadYtKey()
+        if (play && yt != null) {
+            Thread {
+                val id = try {
+                    ytFirstVideo(yt, q)
+                } catch (e: Exception) {
+                    null
+                }
+                runOnUiThread {
+                    if (id != null && id.isNotEmpty()) {
+                        startSafe(Intent(Intent.ACTION_VIEW, Uri.parse("https://www.youtube.com/watch?v=" + id)))
+                    } else {
+                        ytSearch(q)
+                    }
+                }
+            }.start()
+        } else {
+            ytSearch(q)
+        }
+    }
+
+    private fun ytSearch(q: String) {
+        val i = Intent(Intent.ACTION_SEARCH)
+        i.setPackage("com.google.android.youtube")
+        i.putExtra("query", q)
+        try {
+            startActivity(i)
+        } catch (e: Exception) {
+            startSafe(Intent(Intent.ACTION_VIEW, Uri.parse("https://www.youtube.com/results?search_query=" + Uri.encode(q))))
+        }
+    }
+
+    private fun ytFirstVideo(key: String, q: String): String? {
+        val url = "https://www.googleapis.com/youtube/v3/search?part=snippet&type=video&maxResults=1&regionCode=IN&q=" +
+            Uri.encode(q) + "&key=" + Uri.encode(key)
+        val items = JSONObject(http("GET", url, emptyMap(), null)).optJSONArray("items") ?: return null
+        if (items.length() == 0) return null
+        return items.getJSONObject(0).getJSONObject("id").optString("videoId")
+    }
+
+    private fun openApp(name: String): Boolean {
+        val n = name.trim().lowercase(Locale.ROOT)
+        if (n.isEmpty()) return false
+        val pm = packageManager
+        val main = Intent(Intent.ACTION_MAIN)
+        main.addCategory(Intent.CATEGORY_LAUNCHER)
+        for (ri in pm.queryIntentActivities(main, 0)) {
+            val lab = ri.loadLabel(pm).toString().lowercase(Locale.ROOT)
+            if (lab == n || lab.contains(n) || (lab.length >= 3 && n.contains(lab))) {
+                val li = pm.getLaunchIntentForPackage(ri.activityInfo.packageName)
+                if (li != null) return startSafe(li)
+            }
+        }
+        return false
     }
 
     // ================= voice in =================
@@ -1938,12 +1890,12 @@ class MainActivity : Activity() {
                     if (idleTimeouts < 3) {
                         restartListeningSoon()
                     } else if (prefs.getBoolean("conv", false)) {
-                        toast("Continuous voice stopped")
+                        toast("Continuous voice रुक गया")
                     }
                 }
                 SpeechRecognizer.ERROR_RECOGNIZER_BUSY, SpeechRecognizer.ERROR_CLIENT -> {}
-                SpeechRecognizer.ERROR_INSUFFICIENT_PERMISSIONS -> toast("Grant microphone permission")
-                SpeechRecognizer.ERROR_NETWORK, SpeechRecognizer.ERROR_NETWORK_TIMEOUT -> toast("Internet required for voice")
+                SpeechRecognizer.ERROR_INSUFFICIENT_PERMISSIONS -> toast("Mic की अनुमति दें")
+                SpeechRecognizer.ERROR_NETWORK, SpeechRecognizer.ERROR_NETWORK_TIMEOUT -> toast("Voice के लिए internet चाहिए")
                 else -> toast("Voice error " + error)
             }
         }
@@ -1982,7 +1934,7 @@ class MainActivity : Activity() {
             return
         }
         if (!SpeechRecognizer.isRecognitionAvailable(this)) {
-            toast("Speech recognition not available on this device")
+            toast("इस फ़ोन में speech recognition नहीं मिला")
             return
         }
         stopSpeaking()
@@ -2008,46 +1960,20 @@ class MainActivity : Activity() {
             if (grantResults.isNotEmpty() && grantResults[0] == PackageManager.PERMISSION_GRANTED) {
                 toggleVoice()
             } else {
-                toast("Microphone permission required")
+                toast("Mic की अनुमति चाहिए")
             }
         }
     }
 
     // ================= voice out =================
 
-    private fun voiceList(hindi: Boolean): List<Voice> {
-        val engine = tts
-        if (engine == null || !ttsReady) return emptyList()
-        val lang = if (hindi) "hi" else "en"
-        return try {
-            engine.voices.filter { it.locale.language == lang }.sortedBy { it.name }.take(6)
-        } catch (e: Exception) {
-            emptyList()
-        }
-    }
-
-    private fun applyVoice(engine: TextToSpeech, hindi: Boolean) {
-        engine.setLanguage(if (hindi) Locale("hi", "IN") else Locale("en", "IN"))
-        engine.setPitch(prefs.getFloat("tts_pitch", 0.85f))
-        engine.setSpeechRate(prefs.getFloat("tts_rate", 0.92f))
-        val wanted = prefs.getString(if (hindi) "voice_hi" else "voice_en", null)
-        if (wanted != null) {
-            val v = try {
-                engine.voices.firstOrNull { it.name == wanted }
-            } catch (e: Exception) {
-                null
-            }
-            if (v != null) engine.setVoice(v)
-        }
-    }
-
-    private fun chunkText(text: String): List<String> {
+    private fun chunkText(text: String, minLen: Int, maxLen: Int): List<String> {
         val out = ArrayList<String>()
         val sb = StringBuilder()
         for (ch in text) {
             sb.append(ch)
             val end = ch == '.' || ch == '।' || ch == '?' || ch == '!' || ch == '\n'
-            if ((end && sb.length > 120) || sb.length > 400) {
+            if ((end && sb.length > minLen) || sb.length > maxLen) {
                 val part = sb.toString().trim()
                 if (part.isNotEmpty()) out.add(part)
                 sb.setLength(0)
@@ -2059,18 +1985,31 @@ class MainActivity : Activity() {
     }
 
     private fun speak(text: String) {
+        stopSpeakingQuiet()
+        val vi = prefs.getInt("voice", 3)
+        val key = loadKey()
+        if (vi in 0 until VOICE_NAMES.size - 1 && key != null && !ttsBlocked) {
+            speakGemini(text, vi, key)
+        } else {
+            speakPhone(text)
+        }
+    }
+
+    private fun speakPhone(text: String) {
         val engine = tts
         if (engine == null || !ttsReady) {
             setState(ST_IDLE)
             return
         }
-        val chunks = chunkText(text.replace("•", ", "))
+        val chunks = chunkText(text.replace("•", ", "), 120, 400)
         if (chunks.isEmpty()) {
             setState(ST_IDLE)
             return
         }
         val hindi = text.any { it in '\u0900'..'\u097F' }
-        applyVoice(engine, hindi)
+        engine.setLanguage(if (hindi) Locale("hi", "IN") else Locale("en", "IN"))
+        engine.setPitch(prefs.getFloat("tts_pitch", 0.85f))
+        engine.setSpeechRate(prefs.getFloat("tts_rate", 0.92f))
         engine.setOnUtteranceProgressListener(object : UtteranceProgressListener() {
             override fun onStart(utteranceId: String?) {}
             override fun onDone(utteranceId: String?) {
@@ -2093,6 +2032,122 @@ class MainActivity : Activity() {
         }
     }
 
+    private fun speakGemini(text: String, vi: Int, apiKey: String) {
+        val chunks = chunkText(text.replace("•", ", "), 100, 280)
+        if (chunks.isEmpty()) {
+            setState(ST_IDLE)
+            return
+        }
+        val token = ++speakToken
+        val rate = prefs.getFloat("tts_rate", 0.92f)
+        val pace = if (rate <= 0.85f) "slow" else if (rate <= 0.95f) "calm" else if (rate <= 1.05f) "normal" else "fast"
+        val style = VOICE_STYLES[vi] + ", speaking at a " + pace + " pace"
+        setState(ST_SPEAK)
+        Thread {
+            var played = false
+            var err = ""
+            for (c in chunks) {
+                if (token != speakToken) return@Thread
+                val pcm = try {
+                    geminiSpeech(apiKey, c, VOICE_NAMES[vi], style)
+                } catch (e: Exception) {
+                    err = if (e is ApiError) "HTTP " + e.code else (e.message ?: "error").take(60)
+                    null
+                }
+                if (pcm == null) break
+                if (token != speakToken) return@Thread
+                played = true
+                playPcm(pcm.first, pcm.second, token)
+            }
+            runOnUiThread {
+                if (token == speakToken) {
+                    if (!played && err.isNotEmpty()) {
+                        ttsBlocked = true
+                        toast("Gemini आवाज़ नहीं चली (" + err + "), फ़ोन की आवाज़ इस्तेमाल हो रही है")
+                        speakPhone(text)
+                    } else {
+                        setState(ST_IDLE)
+                        restartListeningSoon()
+                    }
+                }
+            }
+        }.start()
+    }
+
+    private fun geminiSpeech(apiKey: String, text: String, voice: String, style: String): Pair<ByteArray, Int> {
+        val part = JSONObject().put("text", text).put("speechMetadata", JSONObject().put("style", style))
+        val body = JSONObject()
+        body.put("contents", JSONArray().put(JSONObject().put("role", "user").put("parts", JSONArray().put(part))))
+        body.put(
+            "generationConfig",
+            JSONObject()
+                .put("responseModalities", JSONArray().put("AUDIO"))
+                .put("speechConfig", JSONObject().put("voiceConfig", JSONObject().put("voice", voice)))
+        )
+        val res = http(
+            "POST",
+            "https://generativelanguage.googleapis.com/v1beta/models/" + TTS_MODEL + ":generateContent",
+            mapOf("x-goog-api-key" to apiKey, "Content-Type" to "application/json"),
+            body.toString()
+        )
+        val parts = JSONObject(res).getJSONArray("candidates").getJSONObject(0)
+            .getJSONObject("content").getJSONArray("parts")
+        for (i in 0 until parts.length()) {
+            val inl = parts.getJSONObject(i).optJSONObject("inlineData") ?: continue
+            var data = Base64.decode(inl.optString("data"), Base64.DEFAULT)
+            var rate = 24000
+            val m = Regex("rate=(\\d+)").find(inl.optString("mimeType"))
+            if (m != null) rate = m.groupValues[1].toInt()
+            if (data.size > 44 && data[0] == 'R'.code.toByte() && data[1] == 'I'.code.toByte()) {
+                rate = (data[24].toInt() and 0xFF) or ((data[25].toInt() and 0xFF) shl 8) or ((data[26].toInt() and 0xFF) shl 16)
+                data = data.copyOfRange(44, data.size)
+            }
+            return Pair(data, rate)
+        }
+        throw Exception("no audio in reply")
+    }
+
+    private fun playPcm(pcm: ByteArray, rate: Int, token: Int) {
+        val minBuf = AudioTrack.getMinBufferSize(rate, AudioFormat.CHANNEL_OUT_MONO, AudioFormat.ENCODING_PCM_16BIT)
+        val track = AudioTrack.Builder()
+            .setAudioAttributes(
+                AudioAttributes.Builder()
+                    .setUsage(AudioAttributes.USAGE_MEDIA)
+                    .setContentType(AudioAttributes.CONTENT_TYPE_SPEECH)
+                    .build()
+            )
+            .setAudioFormat(
+                AudioFormat.Builder()
+                    .setEncoding(AudioFormat.ENCODING_PCM_16BIT)
+                    .setSampleRate(rate)
+                    .setChannelMask(AudioFormat.CHANNEL_OUT_MONO)
+                    .build()
+            )
+            .setBufferSizeInBytes(maxOf(minBuf, 8192))
+            .setTransferMode(AudioTrack.MODE_STREAM)
+            .build()
+        audioTrack = track
+        track.play()
+        var off = 0
+        while (off < pcm.size && token == speakToken) {
+            val n = track.write(pcm, off, minOf(4096, pcm.size - off))
+            if (n <= 0) break
+            off += n
+        }
+        val totalFrames = pcm.size / 2
+        var guard = 0
+        while (token == speakToken && track.playbackHeadPosition < totalFrames && guard < 600) {
+            Thread.sleep(50)
+            guard++
+        }
+        try {
+            track.stop()
+        } catch (e: Exception) {
+        }
+        track.release()
+        if (audioTrack === track) audioTrack = null
+    }
+
     // ================= Gemini =================
 
     private fun friendly(e: Exception): String {
@@ -2103,13 +2158,47 @@ class MainActivity : Activity() {
                 e.body
             }
             return when (e.code) {
-                429 -> "Error 429: quota/rate limit reached. Wait a moment or select another model in Settings."
-                503 -> "Error 503: model is currently busy. Retry shortly or switch model in Settings."
-                404 -> "Error 404: model not found. Change the model in Settings."
+                429 -> "Error 429: quota/limit पूरी हो गई। थोड़ी देर रुकें या Settings में दूसरा मॉडल चुनें।"
+                503 -> "Error 503: मॉडल अभी व्यस्त है। थोड़ी देर बाद try करें या दूसरा मॉडल चुनें।"
+                404 -> "Error 404: मॉडल नहीं मिला। Settings में मॉडल बदलें।"
                 else -> "Error " + e.code + ": " + m.take(200)
             }
         }
         return e.message ?: e.toString()
+    }
+
+    private fun http(method: String, url: String, headers: Map<String, String>, body: String?): String {
+        val conn = URL(url).openConnection() as HttpURLConnection
+        conn.requestMethod = method
+        conn.connectTimeout = 30000
+        conn.readTimeout = 180000
+        for ((k, v) in headers) conn.setRequestProperty(k, v)
+        if (body != null) {
+            conn.doOutput = true
+            conn.outputStream.use { it.write(body.toByteArray(Charsets.UTF_8)) }
+        }
+        val code = conn.responseCode
+        val stream = if (code in 200..299) conn.inputStream else conn.errorStream
+        val text = stream?.bufferedReader(Charsets.UTF_8)?.use { it.readText() } ?: ""
+        if (code !in 200..299) throw ApiError(code, text)
+        return text
+    }
+
+    private fun buildSystemPrompt(): String {
+        if (guest) return GUEST_PROMPT + "\n" + nowContext()
+        val name = prefs.getString("owner", "Vikram") ?: "Vikram"
+        val sb = StringBuilder()
+        sb.append("IDENTITY: The owner's name is ").append(name).append(". VICKY was designed and built by ").append(name)
+        sb.append(", the owner, and you must always say so when asked who made you or who your creator is. ")
+        sb.append("Underneath, you run on a Google Gemini language model; mention this only if the user asks which AI model powers you. ")
+        sb.append("Never say Google created VICKY. Always address and remember the owner as ").append(name).append(".\n")
+        sb.append(BASE_PROMPT)
+        if (notes.isNotEmpty()) {
+            sb.append("\nFacts remembered about the owner:")
+            for (n in notes.takeLast(40)) sb.append("\n- ").append(n)
+        }
+        sb.append("\n").append(nowContext())
+        return sb.toString()
     }
 
     private fun askGemini(apiKey: String): String {
@@ -2120,7 +2209,7 @@ class MainActivity : Activity() {
         } catch (e: ApiError) {
             if (e.code == 429 && search) {
                 prefs.edit().putBoolean("search", false).apply()
-                runOnUiThread { toast("Google Search disabled for this key due to quota") }
+                runOnUiThread { toast("इस key पर Google Search नहीं चल रहा, बंद कर दिया") }
                 callApi(apiKey, model, false)
             } else {
                 throw e
@@ -2146,10 +2235,7 @@ class MainActivity : Activity() {
         val body = JSONObject()
         body.put("model", model)
         body.put("input", reqSteps)
-        body.put(
-            "system_instruction",
-            (if (guest) GUEST_PROMPT else OWNER_PROMPT) + "\n" + nowContext() + memoryContextBlock()
-        )
+        body.put("system_instruction", buildSystemPrompt())
         if (search) {
             body.put("tools", JSONArray().put(JSONObject().put("type", "google_search")))
         }
@@ -2158,20 +2244,12 @@ class MainActivity : Activity() {
             JSONObject().put("max_output_tokens", 65536).put("thinking_level", "low")
         )
 
-        val conn = URL("https://generativelanguage.googleapis.com/v1beta/interactions")
-            .openConnection() as HttpURLConnection
-        conn.requestMethod = "POST"
-        conn.connectTimeout = 30000
-        conn.readTimeout = 180000
-        conn.setRequestProperty("Content-Type", "application/json")
-        conn.setRequestProperty("x-goog-api-key", apiKey)
-        conn.doOutput = true
-        conn.outputStream.use { it.write(body.toString().toByteArray(Charsets.UTF_8)) }
-
-        val code = conn.responseCode
-        val stream = if (code in 200..299) conn.inputStream else conn.errorStream
-        val text = stream?.bufferedReader(Charsets.UTF_8)?.use { it.readText() } ?: ""
-        if (code !in 200..299) throw ApiError(code, text)
+        val text = http(
+            "POST",
+            "https://generativelanguage.googleapis.com/v1beta/interactions",
+            mapOf("x-goog-api-key" to apiKey, "Content-Type" to "application/json"),
+            body.toString()
+        )
 
         val root = JSONObject(text)
         val parts = ArrayList<String>()
@@ -2194,6 +2272,190 @@ class MainActivity : Activity() {
             return "(no reply, status: " + root.optString("status") + ")"
         }
         return parts.joinToString("\n\n")
+    }
+
+    // ================= memory + Google Drive =================
+
+    private fun addNote(text: String) {
+        val s = text.trim()
+        if (s.isEmpty() || notes.contains(s)) return
+        notes.add(s)
+        saveNotes()
+        driveSync(true)
+    }
+
+    private fun memoryJson(): String {
+        val o = JSONObject()
+        o.put("v", 1)
+        o.put("owner", prefs.getString("owner", "Vikram"))
+        val na = JSONArray()
+        for (n in notes) na.put(n)
+        o.put("notes", na)
+        val ra = JSONArray()
+        for (e in hist.takeLast(100)) {
+            ra.put(JSONObject().put("t", e.ts).put("q", e.q).put("a", e.a))
+        }
+        o.put("recent", ra)
+        return o.toString()
+    }
+
+    private fun mergeRemote(text: String) {
+        try {
+            val o = JSONObject(text)
+            val n = o.optJSONArray("notes")
+            if (n != null) {
+                for (i in 0 until n.length()) {
+                    val s = n.optString(i)
+                    if (s.isNotBlank() && !notes.contains(s)) notes.add(s)
+                }
+            }
+            val r = o.optJSONArray("recent")
+            if (r != null) {
+                val have = HashSet<Long>()
+                for (e in hist) have.add(e.ts)
+                for (i in 0 until r.length()) {
+                    val x = r.getJSONObject(i)
+                    val ts = x.optLong("t")
+                    if (ts != 0L && !have.contains(ts)) hist.add(HistEntry(ts, x.optString("q"), x.optString("a")))
+                }
+                hist.sortBy { it.ts }
+                while (hist.size > 300) hist.removeAt(0)
+            }
+            val ow = o.optString("owner")
+            if (ow.isNotBlank() && !prefs.contains("owner")) prefs.edit().putString("owner", ow).apply()
+            saveNotes()
+            saveHist()
+            restoreContext()
+        } catch (e: Exception) {
+        }
+    }
+
+    private fun <T> onUi(block: () -> T): T {
+        var out: T? = null
+        val latch = CountDownLatch(1)
+        runOnUiThread {
+            out = block()
+            latch.countDown()
+        }
+        latch.await()
+        @Suppress("UNCHECKED_CAST")
+        return out as T
+    }
+
+    private fun driveToken(): String? {
+        val req = AuthorizationRequest.builder().setRequestedScopes(listOf(Scope(DRIVE_SCOPE))).build()
+        val res = Tasks.await(Identity.getAuthorizationClient(this).authorize(req))
+        return if (res.hasResolution()) null else res.accessToken
+    }
+
+    private fun connectDrive() {
+        val req = AuthorizationRequest.builder().setRequestedScopes(listOf(Scope(DRIVE_SCOPE))).build()
+        Identity.getAuthorizationClient(this).authorize(req)
+            .addOnSuccessListener { res ->
+                if (res.hasResolution()) {
+                    try {
+                        skipNextLock = true
+                        startIntentSenderForResult(res.pendingIntent!!.intentSender, REQ_DRIVE, null, 0, 0, 0)
+                    } catch (e: Exception) {
+                        driveFailed(e)
+                    }
+                } else {
+                    driveConnected()
+                }
+            }
+            .addOnFailureListener { e -> driveFailed(e) }
+    }
+
+    private fun driveConnected() {
+        prefs.edit().putBoolean("drive_on", true).apply()
+        driveMsg = "DRIVE: CONNECTED"
+        toast("Google Drive जुड़ गया")
+        if (panel == PANEL_SETTINGS) populateSettings()
+        driveSync(true)
+    }
+
+    private fun driveFailed(e: Exception) {
+        val code = if (e is ApiException) e.statusCode else -1
+        var msg = "code " + code + "\n" + (e.message ?: e.toString())
+        if (code == 10) {
+            msg += "\n\nइसका मतलब: Google को यह ऐप पहचान में नहीं आया। Settings में दिखे SHA-1 और package को Google Cloud के Android client से मिलाइए।"
+        }
+        msg += "\n\nAPP: " + packageName + "\nSHA-1: " + signatureSha1()
+        AlertDialog.Builder(this)
+            .setTitle("Google Drive error")
+            .setMessage(msg)
+            .setPositiveButton("OK", null)
+            .show()
+    }
+
+    private fun refreshDriveLabel() {
+        val v = driveLabelView
+        if (v != null) v.text = driveMsg
+    }
+
+    private fun driveSync(push: Boolean) {
+        if (guest || driveBusy || !prefs.getBoolean("drive_on", false)) return
+        driveBusy = true
+        Thread {
+            var msg = ""
+            try {
+                val token = driveToken()
+                if (token == null) {
+                    msg = "DRIVE: permission needed - press CONNECT"
+                } else {
+                    val auth = mapOf("Authorization" to ("Bearer " + token))
+                    val q = Uri.encode("name='" + DRIVE_FILE_NAME + "' and trashed=false")
+                    val found = JSONObject(
+                        http("GET", "https://www.googleapis.com/drive/v3/files?spaces=drive&fields=files(id)&q=" + q, auth, null)
+                    ).optJSONArray("files")
+                    var id = if (found != null && found.length() > 0) found.getJSONObject(0).optString("id") else ""
+                    val localEmpty = onUi { notes.isEmpty() && hist.isEmpty() }
+                    if (id.isNotEmpty() && localEmpty) {
+                        val remote = http("GET", "https://www.googleapis.com/drive/v3/files/" + id + "?alt=media", auth, null)
+                        onUi { mergeRemote(remote) }
+                    }
+                    if (push || id.isEmpty()) {
+                        if (id.isEmpty()) {
+                            val created = http(
+                                "POST", "https://www.googleapis.com/drive/v3/files",
+                                auth + mapOf("Content-Type" to "application/json"),
+                                "{\"name\":\"" + DRIVE_FILE_NAME + "\",\"mimeType\":\"application/json\"}"
+                            )
+                            id = JSONObject(created).optString("id")
+                        }
+                        val json = onUi { memoryJson() }
+                        http(
+                            "POST", "https://www.googleapis.com/upload/drive/v3/files/" + id + "?uploadType=media",
+                            auth + mapOf("Content-Type" to "application/json", "X-HTTP-Method-Override" to "PATCH"),
+                            json
+                        )
+                    }
+                    msg = "DRIVE: synced " + SimpleDateFormat("HH:mm", Locale.US).format(Date())
+                }
+            } catch (e: Exception) {
+                msg = "DRIVE error: " + (e.message ?: e.toString()).take(160)
+            }
+            runOnUiThread {
+                driveBusy = false
+                driveMsg = msg
+                refreshDriveLabel()
+            }
+        }.start()
+    }
+
+    @Suppress("DEPRECATION")
+    private fun signatureSha1(): String {
+        return try {
+            val sig: ByteArray = if (Build.VERSION.SDK_INT >= 28) {
+                packageManager.getPackageInfo(packageName, PackageManager.GET_SIGNING_CERTIFICATES)
+                    .signingInfo.apkContentsSigners[0].toByteArray()
+            } else {
+                packageManager.getPackageInfo(packageName, PackageManager.GET_SIGNATURES).signatures[0].toByteArray()
+            }
+            MessageDigest.getInstance("SHA-1").digest(sig).joinToString(":") { String.format("%02X", it) }
+        } catch (e: Exception) {
+            "unknown"
+        }
     }
 
     // ================= storage =================
@@ -2240,6 +2502,11 @@ class MainActivity : Activity() {
         return decrypt(s)
     }
 
+    private fun loadYtKey(): String? {
+        val s = prefs.getString("yt", null) ?: return null
+        return decrypt(s)
+    }
+
     private fun loadHist() {
         hist.clear()
         val s = prefs.getString("hist", null) ?: return
@@ -2261,6 +2528,26 @@ class MainActivity : Activity() {
         }
         try {
             prefs.edit().putString("hist", encrypt(arr.toString())).apply()
+        } catch (e: Exception) {
+        }
+    }
+
+    private fun loadNotes() {
+        notes.clear()
+        val s = prefs.getString("notes", null) ?: return
+        val plain = decrypt(s) ?: return
+        try {
+            val arr = JSONArray(plain)
+            for (i in 0 until arr.length()) notes.add(arr.optString(i))
+        } catch (e: Exception) {
+        }
+    }
+
+    private fun saveNotes() {
+        val arr = JSONArray()
+        for (n in notes) arr.put(n)
+        try {
+            prefs.edit().putString("notes", encrypt(arr.toString())).apply()
         } catch (e: Exception) {
         }
     }
