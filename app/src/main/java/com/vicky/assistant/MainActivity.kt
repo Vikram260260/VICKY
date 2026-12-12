@@ -161,7 +161,7 @@ PHONE ACTIONS: You CAN control this phone through the app. Never say you lack pe
 - Maps or place search: {"a":"maps","q":"nearest pharmacy"}
 - Web search: {"a":"web","q":"text"}
 - Guest mode on: {"a":"guest"}. Dark mode: {"a":"dark","on":true}. Auto-lock time: {"a":"lock","sec":300}
-- Remember a fact for the future: {"a":"remember","text":"fact"}
+- Remember or save a fact for the future. Use this whenever the user asks you to remember, save or keep something, for example "याद रखो", "सुरक्षित कर लो", "save this": {"a":"remember","text":"the fact written clearly"}
 Use the current local date and time from the context line to compute times. Use 24-hour hours. If a time is missing, ask for it in one short question. Use an action only when the user clearly asks for it.
 """.trimIndent()
 
@@ -529,12 +529,15 @@ class MainActivity : Activity() {
     private var langTag = "hi-IN"
     private var idleTimeouts = 0
     private var driveBusy = false
+    private var drivePending = false
     private var driveMsg = ""
 
     private val history = ArrayList<Pair<Boolean, String>>()
     private val shown = ArrayList<Pair<Boolean, String>>()
     private val hist = ArrayList<HistEntry>()
     private val notes = ArrayList<String>()
+    private val delTs = HashSet<Long>()
+    private val delNotes = HashSet<String>()
 
     // ================= lifecycle =================
 
@@ -546,6 +549,7 @@ class MainActivity : Activity() {
         guest = prefs.getBoolean("guest", false)
         loadHist()
         loadNotes()
+        loadTombs()
         if (!guest) restoreContext()
         driveMsg = if (prefs.getBoolean("drive_on", false)) "DRIVE: CONNECTED" else "DRIVE: NOT CONNECTED"
         applyTheme()
@@ -869,8 +873,7 @@ class MainActivity : Activity() {
         val clearAll = chip("CLEAR ALL")
         clearAll.setTextColor(Pal.red)
         clearAll.setOnClickListener {
-            hist.clear()
-            saveHist()
+            deleteAllHistory()
             populateHistory()
         }
         hh.addView(clearAll)
@@ -925,16 +928,23 @@ class MainActivity : Activity() {
         val nf = nameField
         if (nf != null) {
             val n = nf.text.toString().trim()
-            if (n.isNotEmpty()) prefs.edit().putString("owner", n).commit()
+            if (n.isNotEmpty()) prefs.edit().putString("owner", n).apply()
         }
         val tf = notesField
         if (tf != null) {
-            notes.clear()
+            val newList = ArrayList<String>()
             for (ln in tf.text.toString().split("\n")) {
                 val s = ln.trim()
-                if (s.isNotEmpty()) notes.add(s)
+                if (s.isNotEmpty() && !newList.contains(s)) newList.add(s)
             }
+            for (old in notes) {
+                if (!newList.contains(old)) delNotes.add(noteHash(old))
+            }
+            for (s in newList) delNotes.remove(noteHash(s))
+            notes.clear()
+            notes.addAll(newList)
             saveNotes()
+            saveTombs()
         }
     }
 
@@ -997,7 +1007,7 @@ class MainActivity : Activity() {
                 return@setOnClickListener
             }
             try {
-                prefs.edit().putString("k", encrypt(k)).commit()
+                prefs.edit().putString("k", encrypt(k)).apply()
             } catch (e: Exception) {
                 toast("सेव नहीं हुई: " + e.message)
                 return@setOnClickListener
@@ -1009,7 +1019,7 @@ class MainActivity : Activity() {
         }
         val delB = hudButton("DELETE KEY", false, Pal.red)
         delB.setOnClickListener {
-            prefs.edit().remove("k").commit()
+            prefs.edit().remove("k").apply()
             refreshKey()
             toast("Key मिटा दी गई")
         }
@@ -1021,18 +1031,17 @@ class MainActivity : Activity() {
         sec("MODEL")
         val curModel = prefs.getString("model", DEFAULT_MODEL) ?: DEFAULT_MODEL
         val ml = if (MODEL_OPTIONS.contains(curModel)) MODEL_OPTIONS else MODEL_OPTIONS + curModel
+        add(dropdown(ml, ml.indexOf(curModel)) {
+            val chosen = ml[it]
+            prefs.edit().putString("model", chosen).commit()
+            modelField?.setText(chosen)
+            populateSettings()
+        }, 6)
         val cm = EditText(this)
         cm.hint = "or type a custom model name"
         styleField(cm, false)
         cm.setText(curModel)
         modelField = cm
-        val selIdx = ml.indexOf(curModel).coerceAtLeast(0)
-        add(dropdown(ml, selIdx) { pickedIdx ->
-            val chosen = ml[pickedIdx]
-            prefs.edit().putString("model", chosen).commit()
-            modelField?.setText(chosen)
-            toast("Model: $chosen")
-        }, 6)
         add(cm, 8)
         add(switchRow("Google Search (paid key चाहिए)", prefs.getBoolean("search", false)) { v ->
             prefs.edit().putBoolean("search", v).apply()
@@ -1079,24 +1088,24 @@ class MainActivity : Activity() {
         }, 6)
         sec("VOICE (reply)")
         add(dropdown(VOICE_LABELS, prefs.getInt("voice", 3)) {
-            prefs.edit().putInt("voice", it).commit()
+            prefs.edit().putInt("voice", it).apply()
             ttsBlocked = false
             speak(if (langTag == "hi-IN") "नमस्ते, मैं विकी हूँ। आपकी सेवा में हाज़िर।" else "Hello, I am Vicky, at your service.")
         }, 6)
         sec("SPEAKING SPEED")
-        val rateVals = floatArrayOf(0.85f, 0.92f, 1.0f, 1.15f)
+        val rateVals = floatArrayOf(0.8f, 0.92f, 1.0f, 1.2f)
         var rateSel = 1
         for (i in rateVals.indices) {
-            if (abs(rateVals[i] - prefs.getFloat("tts_rate", 0.92f)) < 0.04f) rateSel = i
+            if (abs(rateVals[i] - prefs.getFloat("tts_rate", 0.92f)) < 0.02f) rateSel = i
         }
         add(dropdown(listOf("Slow", "Calm", "Normal", "Fast"), rateSel) {
             prefs.edit().putFloat("tts_rate", rateVals[it]).apply()
         }, 6)
         sec("PHONE VOICE TONE")
-        val pitchVals = floatArrayOf(0.85f, 0.92f, 1.0f, 1.1f)
+        val pitchVals = floatArrayOf(0.75f, 0.85f, 1.0f, 1.2f)
         var pitchSel = 1
         for (i in pitchVals.indices) {
-            if (abs(pitchVals[i] - prefs.getFloat("tts_pitch", 0.92f)) < 0.04f) pitchSel = i
+            if (abs(pitchVals[i] - prefs.getFloat("tts_pitch", 0.85f)) < 0.02f) pitchSel = i
         }
         add(dropdown(listOf("Deep", "Male", "Normal", "High"), pitchSel) {
             prefs.edit().putFloat("tts_pitch", pitchVals[it]).apply()
@@ -1194,9 +1203,12 @@ class MainActivity : Activity() {
         del.gravity = Gravity.CENTER
         del.background = box(Pal.red, Pal.red, 14)
         del.setOnClickListener {
+            delTs.add(e.ts)
             hist.remove(e)
+            saveTombs()
             saveHist()
             (frame.parent as? ViewGroup)?.removeView(frame)
+            driveSync(true)
         }
         frame.addView(del, FrameLayout.LayoutParams(dp(90), ViewGroup.LayoutParams.MATCH_PARENT).apply {
             gravity = Gravity.END
@@ -1414,13 +1426,20 @@ class MainActivity : Activity() {
     private fun stopSpeakingQuiet() {
         speakToken++
         tts?.stop()
-        try {
-            audioTrack?.apply {
-                if (playState == AudioTrack.PLAYSTATE_PLAYING) pause()
-                flush()
-                stop()
+        val t = audioTrack
+        if (t != null) {
+            try {
+                t.pause()
+            } catch (e: Exception) {
             }
-        } catch (e: Exception) {
+            try {
+                t.flush()
+            } catch (e: Exception) {
+            }
+            try {
+                t.stop()
+            } catch (e: Exception) {
+            }
         }
     }
 
@@ -1511,6 +1530,14 @@ class MainActivity : Activity() {
             history.add(Pair(true, hist[i].q))
             history.add(Pair(false, hist[i].a))
         }
+    }
+
+    private fun deleteAllHistory() {
+        for (e in hist) delTs.add(e.ts)
+        hist.clear()
+        saveTombs()
+        saveHist()
+        driveSync(true)
     }
 
     private fun sendTyped() {
@@ -1649,10 +1676,14 @@ class MainActivity : Activity() {
                     return r("ठीक है, याद रख लिया।", "Noted. I will remember that.")
                 }
             }
-            val ends = listOf("याद रखो", "याद रखना", "yaad rakho", "remember this")
+            val ends = listOf(
+                "याद रखो", "याद रखना", "याद रखिए", "याद कर लो", "सुरक्षित कर लो", "सुरक्षित रखो",
+                "सेव कर लो", "सेव कर दो", "नोट कर लो", "yaad rakho", "yaad rakhna", "save kar lo",
+                "note kar lo", "remember this", "save this", "note this"
+            )
             for (p in ends) {
                 if (t.endsWith(p) && t.length > p.length + 4) {
-                    addNote(raw.trim().substring(0, raw.trim().length - p.length).trim())
+                    addNote(raw.trim().substring(0, raw.trim().length - p.length).trim().trimEnd('।', '.', ',', ' '))
                     return r("ठीक है, याद रख लिया।", "Noted. I will remember that.")
                 }
             }
@@ -1678,8 +1709,7 @@ class MainActivity : Activity() {
         }
 
         if (tokens.any { it in HIST_W } && tokens.any { it in DEL_W }) {
-            hist.clear()
-            saveHist()
+            deleteAllHistory()
             clearChat()
             return r("हिस्ट्री मिटा दी गई।", "History deleted.")
         }
@@ -2016,10 +2046,8 @@ class MainActivity : Activity() {
         }
         val hindi = text.any { it in '\u0900'..'\u097F' }
         engine.setLanguage(if (hindi) Locale("hi", "IN") else Locale("en", "IN"))
-        val safePitch = prefs.getFloat("tts_pitch", 0.92f).coerceIn(0.82f, 1.15f)
-        val safeRate = prefs.getFloat("tts_rate", 0.92f).coerceIn(0.82f, 1.15f)
-        engine.setPitch(safePitch)
-        engine.setSpeechRate(safeRate)
+        engine.setPitch(prefs.getFloat("tts_pitch", 0.85f).coerceIn(0.82f, 1.15f))
+        engine.setSpeechRate(prefs.getFloat("tts_rate", 0.92f).coerceIn(0.82f, 1.15f))
         engine.setOnUtteranceProgressListener(object : UtteranceProgressListener() {
             override fun onStart(utteranceId: String?) {}
             override fun onDone(utteranceId: String?) {
@@ -2151,8 +2179,14 @@ class MainActivity : Activity() {
             guard++
         }
         try {
-            if (track.playState == AudioTrack.PLAYSTATE_PLAYING) track.pause()
+            track.pause()
+        } catch (e: Exception) {
+        }
+        try {
             track.flush()
+        } catch (e: Exception) {
+        }
+        try {
             track.stop()
         } catch (e: Exception) {
         }
@@ -2286,39 +2320,75 @@ class MainActivity : Activity() {
         return parts.joinToString("\n\n")
     }
 
-    // ================= memory + Google Drive =================
+    // ================= memory + Google Drive (pull -> merge -> push) =================
+
+    private fun noteHash(s: String): String {
+        val d = MessageDigest.getInstance("SHA-1").digest(s.trim().toByteArray(Charsets.UTF_8))
+        return d.joinToString("") { String.format("%02x", it) }.take(16)
+    }
 
     private fun addNote(text: String) {
         val s = text.trim()
-        if (s.isEmpty() || notes.contains(s)) return
-        notes.add(s)
+        if (s.isEmpty()) return
+        delNotes.remove(noteHash(s))
+        if (!notes.contains(s)) notes.add(s)
         saveNotes()
+        saveTombs()
         driveSync(true)
     }
 
     private fun memoryJson(): String {
         val o = JSONObject()
-        o.put("v", 1)
+        o.put("v", 2)
         o.put("owner", prefs.getString("owner", "Vikram"))
+        o.put("saved", System.currentTimeMillis())
         val na = JSONArray()
         for (n in notes) na.put(n)
         o.put("notes", na)
         val ra = JSONArray()
-        for (e in hist.takeLast(100)) {
+        for (e in hist.takeLast(200)) {
             ra.put(JSONObject().put("t", e.ts).put("q", e.q).put("a", e.a))
         }
         o.put("recent", ra)
+        val da = JSONArray()
+        for (v in delTs.sorted().takeLast(1000)) da.put(v)
+        o.put("dels", da)
+        val nd = JSONArray()
+        for (h in delNotes.take(500)) nd.put(h)
+        o.put("ndels", nd)
         return o.toString()
     }
 
-    private fun mergeRemote(text: String) {
+    // Runs on the UI thread. Returns true when local data changed.
+    private fun mergeRemote(text: String): Boolean {
+        var changed = false
         try {
             val o = JSONObject(text)
+            val rd = o.optJSONArray("dels")
+            if (rd != null) {
+                for (i in 0 until rd.length()) {
+                    val v = rd.optLong(i)
+                    if (v != 0L && delTs.add(v)) changed = true
+                }
+            }
+            val rn = o.optJSONArray("ndels")
+            if (rn != null) {
+                for (i in 0 until rn.length()) {
+                    val v = rn.optString(i)
+                    if (v.isNotBlank() && delNotes.add(v)) changed = true
+                }
+            }
+            if (hist.removeAll { delTs.contains(it.ts) }) changed = true
+            if (notes.removeAll { delNotes.contains(noteHash(it)) }) changed = true
+
             val n = o.optJSONArray("notes")
             if (n != null) {
                 for (i in 0 until n.length()) {
-                    val s = n.optString(i)
-                    if (s.isNotBlank() && !notes.contains(s)) notes.add(s)
+                    val s = n.optString(i).trim()
+                    if (s.isNotEmpty() && !notes.contains(s) && !delNotes.contains(noteHash(s))) {
+                        notes.add(s)
+                        changed = true
+                    }
                 }
             }
             val r = o.optJSONArray("recent")
@@ -2326,19 +2396,37 @@ class MainActivity : Activity() {
                 val have = HashSet<Long>()
                 for (e in hist) have.add(e.ts)
                 for (i in 0 until r.length()) {
-                    val x = r.getJSONObject(i)
+                    val x = r.optJSONObject(i) ?: continue
                     val ts = x.optLong("t")
-                    if (ts != 0L && !have.contains(ts)) hist.add(HistEntry(ts, x.optString("q"), x.optString("a")))
+                    if (ts != 0L && !have.contains(ts) && !delTs.contains(ts)) {
+                        hist.add(HistEntry(ts, x.optString("q"), x.optString("a")))
+                        have.add(ts)
+                        changed = true
+                    }
                 }
                 hist.sortBy { it.ts }
                 while (hist.size > 300) hist.removeAt(0)
             }
             val ow = o.optString("owner")
             if (ow.isNotBlank() && !prefs.contains("owner")) prefs.edit().putString("owner", ow).apply()
-            saveNotes()
-            saveHist()
-            restoreContext()
+            if (changed) {
+                saveNotes()
+                saveHist()
+                saveTombs()
+            }
         } catch (e: Exception) {
+        }
+        return changed
+    }
+
+    private fun refreshAfterMerge() {
+        if (!sendBusy && shown.isEmpty()) restoreContext()
+        if (panel == PANEL_HISTORY) populateHistory()
+        if (panel == PANEL_SETTINGS) {
+            modelField = null
+            nameField = null
+            notesField = null
+            populateSettings()
         }
     }
 
@@ -2405,8 +2493,34 @@ class MainActivity : Activity() {
         if (v != null) v.text = driveMsg
     }
 
+    private fun backupRemote(auth: Map<String, String>, remote: String) {
+        try {
+            val day = SimpleDateFormat("yyyyMMdd", Locale.US).format(Date())
+            if (prefs.getString("last_backup", "") == day) return
+            val name = "vicky_memory_backup_" + day + ".json"
+            val created = http(
+                "POST", "https://www.googleapis.com/drive/v3/files",
+                auth + mapOf("Content-Type" to "application/json"),
+                "{\"name\":\"" + name + "\",\"mimeType\":\"application/json\"}"
+            )
+            val bid = JSONObject(created).optString("id")
+            if (bid.isEmpty()) return
+            http(
+                "POST", "https://www.googleapis.com/upload/drive/v3/files/" + bid + "?uploadType=media",
+                auth + mapOf("Content-Type" to "application/json", "X-HTTP-Method-Override" to "PATCH"),
+                remote
+            )
+            prefs.edit().putString("last_backup", day).apply()
+        } catch (e: Exception) {
+        }
+    }
+
     private fun driveSync(push: Boolean) {
-        if (guest || driveBusy || !prefs.getBoolean("drive_on", false)) return
+        if (guest || !prefs.getBoolean("drive_on", false)) return
+        if (driveBusy) {
+            if (push) drivePending = true
+            return
+        }
         driveBusy = true
         Thread {
             var msg = ""
@@ -2417,16 +2531,30 @@ class MainActivity : Activity() {
                 } else {
                     val auth = mapOf("Authorization" to ("Bearer " + token))
                     val q = Uri.encode("name='" + DRIVE_FILE_NAME + "' and trashed=false")
-                    val found = JSONObject(
-                        http("GET", "https://www.googleapis.com/drive/v3/files?spaces=drive&fields=files(id)&q=" + q, auth, null)
-                    ).optJSONArray("files")
-                    var id = if (found != null && found.length() > 0) found.getJSONObject(0).optString("id") else ""
-                    val localEmpty = onUi { notes.isEmpty() && hist.isEmpty() }
-                    if (id.isNotEmpty() && localEmpty) {
-                        val remote = http("GET", "https://www.googleapis.com/drive/v3/files/" + id + "?alt=media", auth, null)
-                        onUi { mergeRemote(remote) }
+                    val listUrl = "https://www.googleapis.com/drive/v3/files?spaces=drive&orderBy=modifiedTime%20desc&fields=files(id)&q=" + q
+                    val found = JSONObject(http("GET", listUrl, auth, null)).optJSONArray("files")
+                    val ids = ArrayList<String>()
+                    if (found != null) {
+                        for (i in 0 until minOf(found.length(), 5)) ids.add(found.getJSONObject(i).optString("id"))
                     }
-                    if (push || id.isEmpty()) {
+
+                    // 1) PULL + MERGE: every copy found in Drive is merged into local data first
+                    var changed = false
+                    for (i in ids.indices) {
+                        val remote = http("GET", "https://www.googleapis.com/drive/v3/files/" + ids[i] + "?alt=media", auth, null)
+                        if (remote.isBlank()) continue
+                        if (i == 0) backupRemote(auth, remote)
+                        val c = onUi {
+                            val r = mergeRemote(remote)
+                            if (r) refreshAfterMerge()
+                            r
+                        }
+                        if (c) changed = true
+                    }
+
+                    // 2) PUSH the merged result (never reached if the pull above failed)
+                    var id = if (ids.isNotEmpty()) ids[0] else ""
+                    if (push || changed || id.isEmpty()) {
                         if (id.isEmpty()) {
                             val created = http(
                                 "POST", "https://www.googleapis.com/drive/v3/files",
@@ -2451,6 +2579,10 @@ class MainActivity : Activity() {
                 driveBusy = false
                 driveMsg = msg
                 refreshDriveLabel()
+                if (drivePending) {
+                    drivePending = false
+                    driveSync(true)
+                }
             }
         }.start()
     }
@@ -2562,5 +2694,27 @@ class MainActivity : Activity() {
             prefs.edit().putString("notes", encrypt(arr.toString())).apply()
         } catch (e: Exception) {
         }
+    }
+
+    private fun loadTombs() {
+        delTs.clear()
+        delNotes.clear()
+        for (p in (prefs.getString("dels", "") ?: "").split(",")) {
+            val v = p.trim().toLongOrNull()
+            if (v != null) delTs.add(v)
+        }
+        for (p in (prefs.getString("ndels", "") ?: "").split(",")) {
+            if (p.isNotBlank()) delNotes.add(p.trim())
+        }
+    }
+
+    private fun saveTombs() {
+        val d = delTs.sorted().takeLast(1000)
+        delTs.clear()
+        delTs.addAll(d)
+        prefs.edit()
+            .putString("dels", d.joinToString(","))
+            .putString("ndels", delNotes.take(500).joinToString(","))
+            .apply()
     }
 }
