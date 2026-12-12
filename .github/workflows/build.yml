@@ -11,31 +11,39 @@ permissions:
 jobs:
   build:
     runs-on: ubuntu-latest
+    env:
+      EXPECTED_SHA1: "FB:35:83:4A:9C:66:8C:B6:3C:73:1C:C2:11:F7:43:F6:6D:08:FF:52"
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-java@v4
         with:
           distribution: temurin
           java-version: '17'
-      - name: Prepare signing key
+      - name: Prepare permanent signing key
+        env:
+          KS_B64: ${{ secrets.VICKY_KEYSTORE_B64 }}
         run: |
-          mkdir -p "$HOME/.android"
-          if [ ! -f signing/vicky.keystore ]; then
-            mkdir -p signing
-            keytool -genkeypair -keystore signing/vicky.keystore -storetype PKCS12 -storepass android -keypass android -alias androiddebugkey -keyalg RSA -keysize 2048 -sigalg SHA256withRSA -validity 36500 -dname "CN=VICKY Debug, O=VICKY, C=IN"
-            git config user.name "vicky-build"
-            git config user.email "vicky-build@users.noreply.github.com"
-            git add signing/vicky.keystore
-            git commit -m "Add signing key [skip ci]"
-            git push
+          if [ -z "$KS_B64" ]; then
+            echo "ERROR: GitHub Secret VICKY_KEYSTORE_B64 is missing. Add it in Settings > Secrets and variables > Actions."
+            exit 1
           fi
-          cp signing/vicky.keystore "$HOME/.android/debug.keystore"
-          keytool -list -v -keystore "$HOME/.android/debug.keystore" -storepass android | grep SHA1 || true
+          mkdir -p "$HOME/.android"
+          printf '%s' "$KS_B64" | tr -d ' \n\r' | base64 -d > "$HOME/.android/debug.keystore"
+          SHA=$(keytool -list -v -keystore "$HOME/.android/debug.keystore" -storepass android -alias androiddebugkey | grep "SHA1:" | head -1 | sed 's/.*SHA1: //')
+          echo "SIGNING SHA1: $SHA"
+          if [ "$SHA" != "$EXPECTED_SHA1" ]; then
+            echo "ERROR: keystore does not match. Re-paste the secret exactly."
+            exit 1
+          fi
       - uses: gradle/actions/setup-gradle@v4
         with:
           gradle-version: '8.9'
       - name: Build
         run: gradle assembleDebug --no-daemon
+      - name: Show APK certificate
+        run: |
+          APKSIGNER=$(ls "$ANDROID_HOME"/build-tools/*/apksigner | tail -1)
+          "$APKSIGNER" verify --print-certs app/build/outputs/apk/debug/app-debug.apk | grep -i "SHA-1" || true
       - uses: actions/upload-artifact@v4
         with:
           name: VICKY-apk
