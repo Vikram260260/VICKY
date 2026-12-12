@@ -920,12 +920,12 @@ class MainActivity : Activity() {
         val mf = modelField
         if (mf != null) {
             val m = mf.text.toString().trim()
-            if (m.isNotEmpty()) prefs.edit().putString("model", m).apply()
+            if (m.isNotEmpty()) prefs.edit().putString("model", m).commit()
         }
         val nf = nameField
         if (nf != null) {
             val n = nf.text.toString().trim()
-            if (n.isNotEmpty()) prefs.edit().putString("owner", n).apply()
+            if (n.isNotEmpty()) prefs.edit().putString("owner", n).commit()
         }
         val tf = notesField
         if (tf != null) {
@@ -997,18 +997,19 @@ class MainActivity : Activity() {
                 return@setOnClickListener
             }
             try {
-                prefs.edit().putString("k", encrypt(k)).apply()
+                prefs.edit().putString("k", encrypt(k)).commit()
             } catch (e: Exception) {
                 toast("सेव नहीं हुई: " + e.message)
                 return@setOnClickListener
             }
+            ttsBlocked = false
             keyIn.setText("")
             refreshKey()
             toast("Key सेव हो गई")
         }
         val delB = hudButton("DELETE KEY", false, Pal.red)
         delB.setOnClickListener {
-            prefs.edit().remove("k").apply()
+            prefs.edit().remove("k").commit()
             refreshKey()
             toast("Key मिटा दी गई")
         }
@@ -1020,15 +1021,18 @@ class MainActivity : Activity() {
         sec("MODEL")
         val curModel = prefs.getString("model", DEFAULT_MODEL) ?: DEFAULT_MODEL
         val ml = if (MODEL_OPTIONS.contains(curModel)) MODEL_OPTIONS else MODEL_OPTIONS + curModel
-        add(dropdown(ml, ml.indexOf(curModel)) {
-            prefs.edit().putString("model", ml[it]).apply()
-            populateSettings()
-        }, 6)
         val cm = EditText(this)
         cm.hint = "or type a custom model name"
         styleField(cm, false)
         cm.setText(curModel)
         modelField = cm
+        val selIdx = ml.indexOf(curModel).coerceAtLeast(0)
+        add(dropdown(ml, selIdx) { pickedIdx ->
+            val chosen = ml[pickedIdx]
+            prefs.edit().putString("model", chosen).commit()
+            modelField?.setText(chosen)
+            toast("Model: $chosen")
+        }, 6)
         add(cm, 8)
         add(switchRow("Google Search (paid key चाहिए)", prefs.getBoolean("search", false)) { v ->
             prefs.edit().putBoolean("search", v).apply()
@@ -1075,24 +1079,24 @@ class MainActivity : Activity() {
         }, 6)
         sec("VOICE (reply)")
         add(dropdown(VOICE_LABELS, prefs.getInt("voice", 3)) {
-            prefs.edit().putInt("voice", it).apply()
+            prefs.edit().putInt("voice", it).commit()
             ttsBlocked = false
             speak(if (langTag == "hi-IN") "नमस्ते, मैं विकी हूँ। आपकी सेवा में हाज़िर।" else "Hello, I am Vicky, at your service.")
         }, 6)
         sec("SPEAKING SPEED")
-        val rateVals = floatArrayOf(0.8f, 0.92f, 1.0f, 1.2f)
+        val rateVals = floatArrayOf(0.85f, 0.92f, 1.0f, 1.15f)
         var rateSel = 1
         for (i in rateVals.indices) {
-            if (abs(rateVals[i] - prefs.getFloat("tts_rate", 0.92f)) < 0.02f) rateSel = i
+            if (abs(rateVals[i] - prefs.getFloat("tts_rate", 0.92f)) < 0.04f) rateSel = i
         }
         add(dropdown(listOf("Slow", "Calm", "Normal", "Fast"), rateSel) {
             prefs.edit().putFloat("tts_rate", rateVals[it]).apply()
         }, 6)
         sec("PHONE VOICE TONE")
-        val pitchVals = floatArrayOf(0.75f, 0.85f, 1.0f, 1.2f)
+        val pitchVals = floatArrayOf(0.85f, 0.92f, 1.0f, 1.1f)
         var pitchSel = 1
         for (i in pitchVals.indices) {
-            if (abs(pitchVals[i] - prefs.getFloat("tts_pitch", 0.85f)) < 0.02f) pitchSel = i
+            if (abs(pitchVals[i] - prefs.getFloat("tts_pitch", 0.92f)) < 0.04f) pitchSel = i
         }
         add(dropdown(listOf("Deep", "Male", "Normal", "High"), pitchSel) {
             prefs.edit().putFloat("tts_pitch", pitchVals[it]).apply()
@@ -1411,7 +1415,11 @@ class MainActivity : Activity() {
         speakToken++
         tts?.stop()
         try {
-            audioTrack?.stop()
+            audioTrack?.apply {
+                if (playState == AudioTrack.PLAYSTATE_PLAYING) pause()
+                flush()
+                stop()
+            }
         } catch (e: Exception) {
         }
     }
@@ -2008,8 +2016,10 @@ class MainActivity : Activity() {
         }
         val hindi = text.any { it in '\u0900'..'\u097F' }
         engine.setLanguage(if (hindi) Locale("hi", "IN") else Locale("en", "IN"))
-        engine.setPitch(prefs.getFloat("tts_pitch", 0.85f))
-        engine.setSpeechRate(prefs.getFloat("tts_rate", 0.92f))
+        val safePitch = prefs.getFloat("tts_pitch", 0.92f).coerceIn(0.82f, 1.15f)
+        val safeRate = prefs.getFloat("tts_rate", 0.92f).coerceIn(0.82f, 1.15f)
+        engine.setPitch(safePitch)
+        engine.setSpeechRate(safeRate)
         engine.setOnUtteranceProgressListener(object : UtteranceProgressListener() {
             override fun onStart(utteranceId: String?) {}
             override fun onDone(utteranceId: String?) {
@@ -2141,6 +2151,8 @@ class MainActivity : Activity() {
             guard++
         }
         try {
+            if (track.playState == AudioTrack.PLAYSTATE_PLAYING) track.pause()
+            track.flush()
             track.stop()
         } catch (e: Exception) {
         }
