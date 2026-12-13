@@ -92,34 +92,44 @@ class DriveSync(
             if (manual) onChatMessage("Drive नहीं जुड़ा। Settings में CONNECT GOOGLE DRIVE दबाएँ।")
             return
         }
-        synchronized(syncLock) {
+        val shouldStart = synchronized(syncLock) {
             if (worker != null) {
                 pending = true
                 pendingForce = pendingForce || force
                 pendingManual = pendingManual || manual
-                return
+                false
+            } else {
+                worker = Thread {
+                    var forceThis = force
+                    var manualThis = manual
+                    while (true) {
+                        try {
+                            doSync(forceThis, manualThis)
+                        } catch (e: Exception) {
+                            lastError = friendlyError(e)
+                            if (manualThis) onChatMessage("⚠ Sync failed: ${lastError.take(80)}")
+                        }
+                        val stop = synchronized(syncLock) {
+                            if (!pending) {
+                                worker = null
+                                true
+                            } else {
+                                forceThis = pendingForce
+                                manualThis = pendingManual
+                                pending = false
+                                pendingForce = false
+                                pendingManual = false
+                                false
+                            }
+                        }
+                        if (stop) return@Thread
+                    }
+                }.apply { isDaemon = true }
+                true
             }
-            worker = Thread {
-                var forceThis = force
-                var manualThis = manual
-                while (true) {
-                    try {
-                        doSync(forceThis, manualThis)
-                    } catch (e: Exception) {
-                        lastError = friendlyError(e)
-                        if (manualThis) onChatMessage("⚠ Sync failed: ${lastError.take(80)}")
-                    }
-                    synchronized(syncLock) {
-                        if (!pending) { worker = null; return }
-                        forceThis = pendingForce
-                        manualThis = pendingManual
-                        pending = false
-                        pendingForce = false
-                        pendingManual = false
-                    }
-                }
-            }.apply { isDaemon = true }
-            worker!!.start()
+        }
+        if (shouldStart) {
+            synchronized(syncLock) { worker?.start() }
         }
     }
 
