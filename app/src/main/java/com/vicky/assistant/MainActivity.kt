@@ -1,7 +1,6 @@
 package com.vicky.assistant
 
 import android.Manifest
-import android.app.Activity
 import android.app.AlertDialog
 import android.app.KeyguardManager
 import android.content.Context
@@ -28,8 +27,6 @@ import android.os.Bundle
 import android.os.SystemClock
 import android.provider.AlarmClock
 import android.provider.CalendarContract
-import android.security.keystore.KeyGenParameterSpec
-import android.security.keystore.KeyProperties
 import android.speech.RecognitionListener
 import android.speech.RecognizerIntent
 import android.speech.SpeechRecognizer
@@ -50,35 +47,21 @@ import android.widget.ScrollView
 import android.widget.Switch
 import android.widget.TextView
 import android.widget.Toast
-import com.google.android.gms.auth.api.identity.AuthorizationRequest
-import com.google.android.gms.auth.api.identity.Identity
-import com.google.android.gms.common.api.ApiException
-import com.google.android.gms.common.api.Scope
-import com.google.android.gms.tasks.Tasks
 import org.json.JSONArray
 import org.json.JSONObject
 import java.net.HttpURLConnection
 import java.net.URL
-import java.security.KeyStore
 import java.security.MessageDigest
 import java.text.SimpleDateFormat
 import java.util.Calendar
 import java.util.Date
 import java.util.Locale
-import java.util.concurrent.CountDownLatch
-import javax.crypto.Cipher
-import javax.crypto.KeyGenerator
-import javax.crypto.SecretKey
-import javax.crypto.spec.GCMParameterSpec
 import kotlin.math.abs
 import kotlin.math.cos
 import kotlin.math.sin
 
 private const val DEFAULT_MODEL = "gemini-3.8-flash"
 private const val TTS_MODEL = "gemini-3.8-flash-lite-tts"
-private const val KEY_ALIAS = "vicky_master_key"
-private const val DRIVE_SCOPE = "https://www.googleapis.com/auth/drive.file"
-private const val DRIVE_FILE_NAME = "vicky_memory.json"
 private const val REQ_UNLOCK = 101
 private const val REQ_SETTINGS = 102
 private const val REQ_MIC = 103
@@ -151,6 +134,7 @@ Never mention the current date or time unless the user asks for it. When the use
 If the user's message starts with [VOICE], first give a short answer of 2-3 sentences. Give the full detailed answer only when the user says "पूरा बताओ" or "full batao". Never mention the [VOICE] tag.
 Use Google Search, when it is available, for fresh facts such as news, prices, scores or weather, and mention the source briefly.
 Never ask for or repeat the user's API key or passwords.
+SYNC HONESTY RULE: You cannot directly read, write, upload, or delete Google Drive files yourself, and you must never invent folder names, file names, links, or fake sync confirmations. Never say data is synced, backed up, or uploaded unless SYNC STATUS explicitly shows it happened.
 PHONE ACTIONS: You CAN control this phone through the app. Never say you lack permission or ability for the actions below. When the user asks for one, begin your reply with one tag per action, each on its own line, exactly in this format: [[ACTION {json}]] and then one short confirmation sentence in the user's language.
 - Alarm or reminder within the next 24 hours: {"a":"alarm","h":17,"m":30,"label":"short text"}
 - Reminder at a later date and time: {"a":"reminder","title":"short text","iso":"2026-12-25T09:00"}
@@ -187,8 +171,6 @@ private fun lerpColor(a: Int, b: Int, f: Float): Int {
 }
 
 private fun lighten(c: Int): Int = lerpColor(c, Color.WHITE, 0.55f)
-
-private class HistEntry(val ts: Long, val q: String, val a: String)
 
 private class ApiError(val code: Int, val body: String) : Exception(body)
 
@@ -484,6 +466,9 @@ private class ArcView(ctx: Context) : View(ctx) {
 class MainActivity : Activity() {
 
     private lateinit var prefs: SharedPreferences
+    private lateinit var memory: MemoryStore
+    private lateinit var drive: DriveSync
+
     private lateinit var mainLayout: LinearLayout
     private lateinit var topArea: LinearLayout
     private lateinit var arc: ArcView
@@ -528,30 +513,47 @@ class MainActivity : Activity() {
     private var panel = PANEL_NONE
     private var langTag = "hi-IN"
     private var idleTimeouts = 0
-    private var driveBusy = false
-    private var drivePending = false
-    private var driveMsg = ""
+    private var driveMsg = "DRIVE: NOT CONNECTED"
 
     private val history = ArrayList<Pair<Boolean, String>>()
     private val shown = ArrayList<Pair<Boolean, String>>()
-    private val hist = ArrayList<HistEntry>()
-    private val notes = ArrayList<String>()
-    private val delTs = HashSet<Long>()
-    private val delNotes = HashSet<String>()
 
     // ================= lifecycle =================
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         prefs = getSharedPreferences("vicky_prefs", MODE_PRIVATE)
+        memory = MemoryStore(this)
+        drive = DriveSync(
+            activity = this,
+            store = memory,
+            isGuest = { guest },
+            onMergedUi = { refreshAfterMerge() },
+            onStatusChanged = { st ->
+                driveMsg = st
+                driveLabelView?.text = st
+            },
+            onAuthResolutionNeeded = { intent ->
+                try {
+                    val pi = intent.getParcelableExtra<android.app.PendingIntent>("pending_intent")
+                    if (pi != null) {
+                        skipNextLock = true
+                        startIntentSenderForResult(pi.intentSender, REQ_DRIVE, null, 0, 0, 0)
+                    }
+                } catch (_: Exception) {
+                }
+            },
+            onAuthFailedDialog = { msg -> drive.showErrorAlert(msg) },
+            sha1Provider = { signatureSha1() }
+        )
+
         langTag = prefs.getString("lang", "hi-IN") ?: "hi-IN"
         lockMs = prefs.getLong("lock_ms", 60000L)
         guest = prefs.getBoolean("guest", false)
-        loadHist()
-        loadNotes()
-        loadTombs()
+        driveMsg = if (drive.isConnected()) "DRIVE: CONNECTED" else "DRIVE: NOT CONNECTED"
+        memory.setSyncStatusOnly(driveMsg)
+
         if (!guest) restoreContext()
-        driveMsg = if (prefs.getBoolean("drive_on", false)) "DRIVE: CONNECTED" else "DRIVE: NOT CONNECTED"
         applyTheme()
         setContentView(buildUi())
         tts = TextToSpeech(this) { st -> ttsReady = (st == TextToSpeech.SUCCESS) }
@@ -572,7 +574,11 @@ class MainActivity : Activity() {
         if (guest || lockMs < 0L) {
             unlocked = true
             refreshLockUi()
-            if (!guest && loadKey() == null && panel == PANEL_NONE) showPanel(PANEL_SETTINGS)
+            if (!guest && loadKey() == null && panel == PANEL_NONE) {
+                showPanel(PANEL_SETTINGS)
+            } else if (!guest && drive.isConnected()) {
+                drive.syncNow(pushIfNeeded = memory.isDirty())
+            }
             return
         }
         if (!unlocked || System.currentTimeMillis() - pausedAt > lockMs) {
@@ -580,6 +586,8 @@ class MainActivity : Activity() {
             showPanel(PANEL_NONE)
             refreshLockUi()
             authenticate(REQ_UNLOCK)
+        } else if (!guest && drive.isConnected() && memory.isDirty()) {
+            drive.syncNow(pushIfNeeded = true)
         }
     }
 
@@ -588,6 +596,9 @@ class MainActivity : Activity() {
         resumed = false
         pausedAt = System.currentTimeMillis()
         stopEverything()
+        if (!guest && drive.isConnected() && memory.isDirty()) {
+            drive.syncNow(pushIfNeeded = true)
+        }
     }
 
     override fun onDestroy() {
@@ -932,19 +943,7 @@ class MainActivity : Activity() {
         }
         val tf = notesField
         if (tf != null) {
-            val newList = ArrayList<String>()
-            for (ln in tf.text.toString().split("\n")) {
-                val s = ln.trim()
-                if (s.isNotEmpty() && !newList.contains(s)) newList.add(s)
-            }
-            for (old in notes) {
-                if (!newList.contains(old)) delNotes.add(noteHash(old))
-            }
-            for (s in newList) delNotes.remove(noteHash(s))
-            notes.clear()
-            notes.addAll(newList)
-            saveNotes()
-            saveTombs()
+            memory.replaceNotesFromEditor(tf.text.toString())
         }
     }
 
@@ -958,7 +957,7 @@ class MainActivity : Activity() {
         nameField = null
         notesField = null
         driveLabelView = null
-        driveSync(true)
+        drive.syncNow(pushIfNeeded = true)
         showPanel(PANEL_NONE)
     }
 
@@ -984,7 +983,6 @@ class MainActivity : Activity() {
         head.addView(closeX)
         add(head, 0)
 
-        // ---- API key
         sec("GEMINI API KEY")
         val keyIn = EditText(this)
         keyIn.hint = "Paste API key"
@@ -1007,7 +1005,7 @@ class MainActivity : Activity() {
                 return@setOnClickListener
             }
             try {
-                prefs.edit().putString("k", encrypt(k)).apply()
+                prefs.edit().putString("k", memory.encrypt(k)).apply()
             } catch (e: Exception) {
                 toast("सेव नहीं हुई: " + e.message)
                 return@setOnClickListener
@@ -1027,7 +1025,6 @@ class MainActivity : Activity() {
         keyRow.addView(delB, LinearLayout.LayoutParams(0, wc, 1f).apply { leftMargin = dp(10) })
         add(keyRow, 10)
 
-        // ---- model
         sec("MODEL")
         val curModel = prefs.getString("model", DEFAULT_MODEL) ?: DEFAULT_MODEL
         val ml = if (MODEL_OPTIONS.contains(curModel)) MODEL_OPTIONS else MODEL_OPTIONS + curModel
@@ -1047,11 +1044,10 @@ class MainActivity : Activity() {
             prefs.edit().putBoolean("search", v).apply()
         }, 12)
 
-        // ---- about you
         sec("OWNER NAME")
         val nm = EditText(this)
         styleField(nm, false)
-        nm.setText(prefs.getString("owner", "Vikram"))
+        nm.setText(memory.getOwnerName())
         nameField = nm
         add(nm, 6)
         sec("MEMORY NOTES (one per line)")
@@ -1060,12 +1056,11 @@ class MainActivity : Activity() {
         nt.inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_FLAG_MULTI_LINE
         nt.minLines = 3
         nt.gravity = Gravity.TOP
-        nt.setText(notes.joinToString("\n"))
+        nt.setText(memory.getNotesSnapshot().joinToString("\n"))
         notesField = nt
         add(nt, 6)
         add(label("Say: “याद रखो कि …” / “remember that …”", 10f, Pal.dim, false), 6)
 
-        // ---- appearance + lock
         sec("THEME")
         add(dropdown(listOf("Dark", "Light", "System"), prefs.getInt("mode", 0)) { setMode(it) }, 6)
         sec("AUTO-LOCK AFTER")
@@ -1079,7 +1074,6 @@ class MainActivity : Activity() {
         }, 6)
         add(label("Voice: “lock 5 minute” / “लॉक 10 मिनट कर दो”", 10f, Pal.dim, false), 6)
 
-        // ---- voice
         sec("VOICE INPUT LANGUAGE")
         add(dropdown(listOf("Hindi (hi-IN)", "English (en-IN)"), if (langTag == "hi-IN") 0 else 1) {
             langTag = if (it == 0) "hi-IN" else "en-IN"
@@ -1117,7 +1111,6 @@ class MainActivity : Activity() {
             prefs.edit().putBoolean("speak_typed", v).apply()
         }, 6)
 
-        // ---- youtube key
         sec("YOUTUBE API KEY (optional, for auto-play)")
         val ytIn = EditText(this)
         ytIn.hint = "Paste YouTube Data API key"
@@ -1137,41 +1130,39 @@ class MainActivity : Activity() {
                 toast("key पूरी चिपकाएँ")
                 return@setOnClickListener
             }
-            prefs.edit().putString("yt", encrypt(k)).apply()
+            prefs.edit().putString("yt", memory.encrypt(k)).apply()
             ytIn.setText("")
             refreshYt()
         }
         add(ytSave, 8)
 
-        // ---- drive
         sec("GOOGLE DRIVE MEMORY")
-        val connected = prefs.getBoolean("drive_on", false)
+        val connected = drive.isConnected()
         val dl = label(driveMsg, 11f, if (connected) Pal.green else Pal.amber, true)
         driveLabelView = dl
         add(dl, 6)
         if (connected) {
             val syncB = hudButton("SYNC NOW", false, Pal.accent)
-            syncB.setOnClickListener { driveSync(true) }
+            syncB.setOnClickListener { drive.syncNow(pushIfNeeded = true) }
             add(syncB, 8)
             val offB = hudButton("DISCONNECT DRIVE", false, Pal.red)
             offB.setOnClickListener {
-                prefs.edit().putBoolean("drive_on", false).apply()
+                drive.setConnected(false)
                 driveMsg = "DRIVE: NOT CONNECTED"
                 populateSettings()
             }
             add(offB, 8)
         } else {
             val conB = hudButton("CONNECT GOOGLE DRIVE", false, Pal.accent)
-            conB.setOnClickListener { connectDrive() }
+            conB.setOnClickListener { drive.requestConnect() }
             add(conB, 8)
         }
         val diag = label("APP: " + packageName + "\nSHA-1: " + signatureSha1(), 10f, Pal.dim, false)
         diag.setTextIsSelectable(true)
         add(diag, 8)
 
-        // ---- privacy
         sec("PRIVACY")
-        val hb = hudButton("VIEW HISTORY (" + hist.size + ")", false, Pal.accent)
+        val hb = hudButton("VIEW HISTORY (" + memory.historyCount() + ")", false, Pal.accent)
         hb.setOnClickListener { showPanel(PANEL_HISTORY) }
         add(hb, 6)
         val gb = hudButton("ENTER GUEST MODE", false, Pal.gold)
@@ -1184,14 +1175,15 @@ class MainActivity : Activity() {
 
     private fun populateHistory() {
         histBox.removeAllViews()
-        if (hist.isEmpty()) {
+        val snap = memory.getHistorySnapshot()
+        if (snap.isEmpty()) {
             histBox.addView(label("NO HISTORY", 12f, Pal.dim, false), LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT
             ).apply { topMargin = dp(20) })
             return
         }
-        for (i in hist.indices.reversed()) {
-            histBox.addView(historyRow(hist[i]), LinearLayout.LayoutParams(
+        for (i in snap.indices.reversed()) {
+            histBox.addView(historyRow(snap[i]), LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT
             ).apply { topMargin = dp(8) })
         }
@@ -1203,12 +1195,9 @@ class MainActivity : Activity() {
         del.gravity = Gravity.CENTER
         del.background = box(Pal.red, Pal.red, 14)
         del.setOnClickListener {
-            delTs.add(e.ts)
-            hist.remove(e)
-            saveTombs()
-            saveHist()
+            memory.deleteHistoryEntry(e)
             (frame.parent as? ViewGroup)?.removeView(frame)
-            driveSync(true)
+            drive.scheduleDebouncedPush(1500L)
         }
         frame.addView(del, FrameLayout.LayoutParams(dp(90), ViewGroup.LayoutParams.MATCH_PARENT).apply {
             gravity = Gravity.END
@@ -1312,15 +1301,18 @@ class MainActivity : Activity() {
             onAuthOk(req)
             return
         }
+        @Suppress("DEPRECATION")
         val i = km.createConfirmDeviceCredentialIntent("VICKY", "पहचान की पुष्टि करें")
         if (i == null) {
             onAuthOk(req)
             return
         }
         authInProgress = true
+        @Suppress("DEPRECATION")
         startActivityForResult(i, req)
     }
 
+    @Suppress("DEPRECATION")
     override fun onActivityResult(requestCode: Int, resultCode: Int, data: Intent?) {
         super.onActivityResult(requestCode, resultCode, data)
         if (requestCode == REQ_UNLOCK || requestCode == REQ_SETTINGS || requestCode == REQ_HOST) {
@@ -1330,12 +1322,7 @@ class MainActivity : Activity() {
         } else if (requestCode == REQ_DRIVE) {
             skipNextLock = true
             if (resultCode == RESULT_OK) {
-                try {
-                    Identity.getAuthorizationClient(this).getAuthorizationResultFromIntent(data)
-                    driveConnected()
-                } catch (e: Exception) {
-                    driveFailed(e)
-                }
+                drive.handleAuthActivityResult(data)
             } else {
                 toast("Drive की अनुमति नहीं दी गई")
             }
@@ -1346,7 +1333,11 @@ class MainActivity : Activity() {
         if (req == REQ_UNLOCK) {
             unlocked = true
             refreshLockUi()
-            if (!guest && loadKey() == null) showPanel(PANEL_SETTINGS) else driveSync(false)
+            if (!guest && loadKey() == null) {
+                showPanel(PANEL_SETTINGS)
+            } else if (!guest && drive.isConnected()) {
+                drive.syncNow(pushIfNeeded = memory.isDirty())
+            }
         } else if (req == REQ_SETTINGS) {
             showPanel(PANEL_SETTINGS)
         } else if (req == REQ_HOST) {
@@ -1372,6 +1363,7 @@ class MainActivity : Activity() {
         restoreContext()
         applyMode()
         refreshLockUi()
+        if (drive.isConnected()) drive.syncNow(pushIfNeeded = memory.isDirty())
     }
 
     private fun applyMode() {
@@ -1430,15 +1422,15 @@ class MainActivity : Activity() {
         if (t != null) {
             try {
                 t.pause()
-            } catch (e: Exception) {
+            } catch (_: Exception) {
             }
             try {
                 t.flush()
-            } catch (e: Exception) {
+            } catch (_: Exception) {
             }
             try {
                 t.stop()
-            } catch (e: Exception) {
+            } catch (_: Exception) {
             }
         }
     }
@@ -1525,19 +1517,28 @@ class MainActivity : Activity() {
 
     private fun restoreContext() {
         history.clear()
-        val from = maxOf(0, hist.size - 6)
-        for (i in from until hist.size) {
-            history.add(Pair(true, hist[i].q))
-            history.add(Pair(false, hist[i].a))
+        val snap = memory.getHistorySnapshot()
+        val from = maxOf(0, snap.size - 6)
+        for (i in from until snap.size) {
+            history.add(Pair(true, snap[i].q))
+            history.add(Pair(false, snap[i].a))
+        }
+    }
+
+    private fun refreshAfterMerge() {
+        if (!sendBusy && shown.isEmpty()) restoreContext()
+        if (panel == PANEL_HISTORY) populateHistory()
+        if (panel == PANEL_SETTINGS) {
+            modelField = null
+            nameField = null
+            notesField = null
+            populateSettings()
         }
     }
 
     private fun deleteAllHistory() {
-        for (e in hist) delTs.add(e.ts)
-        hist.clear()
-        saveTombs()
-        saveHist()
-        driveSync(true)
+        memory.deleteAllHistory()
+        drive.scheduleDebouncedPush(1500L)
     }
 
     private fun sendTyped() {
@@ -1601,10 +1602,8 @@ class MainActivity : Activity() {
             if (shownText.isEmpty()) shownText = "✓"
             history.add(Pair(false, ex.first))
             if (!guest) {
-                hist.add(HistEntry(System.currentTimeMillis(), q, shownText))
-                while (hist.size > 300) hist.removeAt(0)
-                saveHist()
-                driveSync(true)
+                memory.addHistoryEntry(q, shownText)
+                drive.scheduleDebouncedPush(2000L)
             }
         }
         shown.add(Pair(false, shownText))
@@ -1625,6 +1624,13 @@ class MainActivity : Activity() {
             if (ch in '\u0966'..'\u096F') sb.append('0' + (ch - '\u0966')) else sb.append(ch)
         }
         return sb.toString()
+    }
+
+    private fun isSyncCommand(t: String): Boolean {
+        val hasSyncWord = t.contains("sync") || t.contains("सिंक") || t.contains("backup") || t.contains("बैकअप")
+        val hasDriveOrData = t.contains("drive") || t.contains("ड्राइव") || t.contains("data") ||
+            t.contains("डाटा") || t.contains("डेटा") || t.contains("memory") || t.contains("मेमोरी")
+        return hasSyncWord && hasDriveOrData
     }
 
     private fun isTimeQuery(t: String): Boolean {
@@ -1669,10 +1675,25 @@ class MainActivity : Activity() {
         fun r(h: String, e: String): String = if (hi) h else e
 
         if (!guest) {
+            if (isSyncCommand(t)) {
+                if (!drive.isConnected()) {
+                    return r(
+                        "Google Drive अभी जुड़ा नहीं है। Settings में जाकर CONNECT GOOGLE DRIVE करें।",
+                        "Google Drive is not connected yet. Please tap CONNECT GOOGLE DRIVE in Settings."
+                    )
+                }
+                drive.syncNow(pushIfNeeded = true)
+                return r(
+                    "Drive सिंक शुरू कर दिया गया है। स्थिति: ${memory.syncStatusSummary()}",
+                    "Drive sync started. Status: ${memory.syncStatusSummary()}"
+                )
+            }
+
             val starts = listOf("remember that ", "remember ", "याद रखो कि ", "याद रखो ", "yaad rakho ")
             for (p in starts) {
                 if (t.startsWith(p) && t.length > p.length + 2) {
-                    addNote(raw.trim().substring(p.length).trim())
+                    memory.addNote(raw.trim().substring(p.length).trim())
+                    drive.scheduleDebouncedPush(2000L)
                     return r("ठीक है, याद रख लिया।", "Noted. I will remember that.")
                 }
             }
@@ -1683,7 +1704,8 @@ class MainActivity : Activity() {
             )
             for (p in ends) {
                 if (t.endsWith(p) && t.length > p.length + 4) {
-                    addNote(raw.trim().substring(0, raw.trim().length - p.length).trim().trimEnd('।', '.', ',', ' '))
+                    memory.addNote(raw.trim().substring(0, raw.trim().length - p.length).trim().trimEnd('।', '.', ',', ' '))
+                    drive.scheduleDebouncedPush(2000L)
                     return r("ठीक है, याद रख लिया।", "Noted. I will remember that.")
                 }
             }
@@ -1745,7 +1767,7 @@ class MainActivity : Activity() {
         val cleaned = ACTION_RE.replace(reply) { m ->
             try {
                 acts.add(JSONObject(m.groupValues[1]))
-            } catch (e: Exception) {
+            } catch (_: Exception) {
             }
             ""
         }
@@ -1756,7 +1778,7 @@ class MainActivity : Activity() {
         return try {
             startActivity(i)
             true
-        } catch (e: Exception) {
+        } catch (_: Exception) {
             toast("यह काम इस फ़ोन पर नहीं हो पाया")
             false
         }
@@ -1787,7 +1809,10 @@ class MainActivity : Activity() {
                 val s = o.optLong("sec", 60L)
                 if (s in 0L..86400L) setLock(s * 1000L)
             }
-            "remember" -> addNote(o.optString("text", ""))
+            "remember" -> {
+                memory.addNote(o.optString("text", ""))
+                drive.scheduleDebouncedPush(2000L)
+            }
         }
     }
 
@@ -1822,7 +1847,7 @@ class MainActivity : Activity() {
         val f = SimpleDateFormat("yyyy-MM-dd'T'HH:mm", Locale.US)
         val d = try {
             f.parse(iso)
-        } catch (e: Exception) {
+        } catch (_: Exception) {
             null
         }
         if (d == null) {
@@ -1858,7 +1883,7 @@ class MainActivity : Activity() {
             Thread {
                 val id = try {
                     ytFirstVideo(yt, q)
-                } catch (e: Exception) {
+                } catch (_: Exception) {
                     null
                 }
                 runOnUiThread {
@@ -1880,7 +1905,7 @@ class MainActivity : Activity() {
         i.putExtra("query", q)
         try {
             startActivity(i)
-        } catch (e: Exception) {
+        } catch (_: Exception) {
             startSafe(Intent(Intent.ACTION_VIEW, Uri.parse("https://www.youtube.com/results?search_query=" + Uri.encode(q))))
         }
     }
@@ -2180,15 +2205,15 @@ class MainActivity : Activity() {
         }
         try {
             track.pause()
-        } catch (e: Exception) {
+        } catch (_: Exception) {
         }
         try {
             track.flush()
-        } catch (e: Exception) {
+        } catch (_: Exception) {
         }
         try {
             track.stop()
-        } catch (e: Exception) {
+        } catch (_: Exception) {
         }
         track.release()
         if (audioTrack === track) audioTrack = null
@@ -2200,7 +2225,7 @@ class MainActivity : Activity() {
         if (e is ApiError) {
             val m = try {
                 JSONObject(e.body).getJSONObject("error").optString("message")
-            } catch (x: Exception) {
+            } catch (_: Exception) {
                 e.body
             }
             return when (e.code) {
@@ -2232,17 +2257,19 @@ class MainActivity : Activity() {
 
     private fun buildSystemPrompt(): String {
         if (guest) return GUEST_PROMPT + "\n" + nowContext()
-        val name = prefs.getString("owner", "Vikram") ?: "Vikram"
+        val name = memory.getOwnerName()
         val sb = StringBuilder()
         sb.append("IDENTITY: The owner's name is ").append(name).append(". VICKY was designed and built by ").append(name)
         sb.append(", the owner, and you must always say so when asked who made you or who your creator is. ")
         sb.append("Underneath, you run on a Google Gemini language model; mention this only if the user asks which AI model powers you. ")
         sb.append("Never say Google created VICKY. Always address and remember the owner as ").append(name).append(".\n")
         sb.append(BASE_PROMPT)
-        if (notes.isNotEmpty()) {
+        val snapNotes = memory.getNotesSnapshot()
+        if (snapNotes.isNotEmpty()) {
             sb.append("\nFacts remembered about the owner:")
-            for (n in notes.takeLast(40)) sb.append("\n- ").append(n)
+            for (n in snapNotes.takeLast(40)) sb.append("\n- ").append(n)
         }
+        sb.append("\nSYNC STATUS: ").append(memory.syncStatusSummary())
         sb.append("\n").append(nowContext())
         return sb.toString()
     }
@@ -2320,271 +2347,16 @@ class MainActivity : Activity() {
         return parts.joinToString("\n\n")
     }
 
-    // ================= memory + Google Drive (pull -> merge -> push) =================
+    // ================= storage helpers =================
 
-    private fun noteHash(s: String): String {
-        val d = MessageDigest.getInstance("SHA-1").digest(s.trim().toByteArray(Charsets.UTF_8))
-        return d.joinToString("") { String.format("%02x", it) }.take(16)
+    private fun loadKey(): String? {
+        val s = prefs.getString("k", null) ?: return null
+        return memory.decrypt(s)
     }
 
-    private fun addNote(text: String) {
-        val s = text.trim()
-        if (s.isEmpty()) return
-        delNotes.remove(noteHash(s))
-        if (!notes.contains(s)) notes.add(s)
-        saveNotes()
-        saveTombs()
-        driveSync(true)
-    }
-
-    private fun memoryJson(): String {
-        val o = JSONObject()
-        o.put("v", 2)
-        o.put("owner", prefs.getString("owner", "Vikram"))
-        o.put("saved", System.currentTimeMillis())
-        val na = JSONArray()
-        for (n in notes) na.put(n)
-        o.put("notes", na)
-        val ra = JSONArray()
-        for (e in hist.takeLast(200)) {
-            ra.put(JSONObject().put("t", e.ts).put("q", e.q).put("a", e.a))
-        }
-        o.put("recent", ra)
-        val da = JSONArray()
-        for (v in delTs.sorted().takeLast(1000)) da.put(v)
-        o.put("dels", da)
-        val nd = JSONArray()
-        for (h in delNotes.take(500)) nd.put(h)
-        o.put("ndels", nd)
-        return o.toString()
-    }
-
-    // Runs on the UI thread. Returns true when local data changed.
-    private fun mergeRemote(text: String): Boolean {
-        var changed = false
-        try {
-            val o = JSONObject(text)
-            val rd = o.optJSONArray("dels")
-            if (rd != null) {
-                for (i in 0 until rd.length()) {
-                    val v = rd.optLong(i)
-                    if (v != 0L && delTs.add(v)) changed = true
-                }
-            }
-            val rn = o.optJSONArray("ndels")
-            if (rn != null) {
-                for (i in 0 until rn.length()) {
-                    val v = rn.optString(i)
-                    if (v.isNotBlank() && delNotes.add(v)) changed = true
-                }
-            }
-            if (hist.removeAll { delTs.contains(it.ts) }) changed = true
-            if (notes.removeAll { delNotes.contains(noteHash(it)) }) changed = true
-
-            val n = o.optJSONArray("notes")
-            if (n != null) {
-                for (i in 0 until n.length()) {
-                    val s = n.optString(i).trim()
-                    if (s.isNotEmpty() && !notes.contains(s) && !delNotes.contains(noteHash(s))) {
-                        notes.add(s)
-                        changed = true
-                    }
-                }
-            }
-            val r = o.optJSONArray("recent")
-            if (r != null) {
-                val have = HashSet<Long>()
-                for (e in hist) have.add(e.ts)
-                for (i in 0 until r.length()) {
-                    val x = r.optJSONObject(i) ?: continue
-                    val ts = x.optLong("t")
-                    if (ts != 0L && !have.contains(ts) && !delTs.contains(ts)) {
-                        hist.add(HistEntry(ts, x.optString("q"), x.optString("a")))
-                        have.add(ts)
-                        changed = true
-                    }
-                }
-                hist.sortBy { it.ts }
-                while (hist.size > 300) hist.removeAt(0)
-            }
-            val ow = o.optString("owner")
-            if (ow.isNotBlank() && !prefs.contains("owner")) prefs.edit().putString("owner", ow).apply()
-            if (changed) {
-                saveNotes()
-                saveHist()
-                saveTombs()
-            }
-        } catch (e: Exception) {
-        }
-        return changed
-    }
-
-    private fun refreshAfterMerge() {
-        if (!sendBusy && shown.isEmpty()) restoreContext()
-        if (panel == PANEL_HISTORY) populateHistory()
-        if (panel == PANEL_SETTINGS) {
-            modelField = null
-            nameField = null
-            notesField = null
-            populateSettings()
-        }
-    }
-
-    private fun <T> onUi(block: () -> T): T {
-        var out: T? = null
-        val latch = CountDownLatch(1)
-        runOnUiThread {
-            out = block()
-            latch.countDown()
-        }
-        latch.await()
-        @Suppress("UNCHECKED_CAST")
-        return out as T
-    }
-
-    private fun driveToken(): String? {
-        val req = AuthorizationRequest.builder().setRequestedScopes(listOf(Scope(DRIVE_SCOPE))).build()
-        val res = Tasks.await(Identity.getAuthorizationClient(this).authorize(req))
-        return if (res.hasResolution()) null else res.accessToken
-    }
-
-    private fun connectDrive() {
-        val req = AuthorizationRequest.builder().setRequestedScopes(listOf(Scope(DRIVE_SCOPE))).build()
-        Identity.getAuthorizationClient(this).authorize(req)
-            .addOnSuccessListener { res ->
-                if (res.hasResolution()) {
-                    try {
-                        skipNextLock = true
-                        startIntentSenderForResult(res.pendingIntent!!.intentSender, REQ_DRIVE, null, 0, 0, 0)
-                    } catch (e: Exception) {
-                        driveFailed(e)
-                    }
-                } else {
-                    driveConnected()
-                }
-            }
-            .addOnFailureListener { e -> driveFailed(e) }
-    }
-
-    private fun driveConnected() {
-        prefs.edit().putBoolean("drive_on", true).apply()
-        driveMsg = "DRIVE: CONNECTED"
-        toast("Google Drive जुड़ गया")
-        if (panel == PANEL_SETTINGS) populateSettings()
-        driveSync(true)
-    }
-
-    private fun driveFailed(e: Exception) {
-        val code = if (e is ApiException) e.statusCode else -1
-        var msg = "code " + code + "\n" + (e.message ?: e.toString())
-        if (code == 10) {
-            msg += "\n\nइसका मतलब: Google को यह ऐप पहचान में नहीं आया। Settings में दिखे SHA-1 और package को Google Cloud के Android client से मिलाइए।"
-        }
-        msg += "\n\nAPP: " + packageName + "\nSHA-1: " + signatureSha1()
-        AlertDialog.Builder(this)
-            .setTitle("Google Drive error")
-            .setMessage(msg)
-            .setPositiveButton("OK", null)
-            .show()
-    }
-
-    private fun refreshDriveLabel() {
-        val v = driveLabelView
-        if (v != null) v.text = driveMsg
-    }
-
-    private fun backupRemote(auth: Map<String, String>, remote: String) {
-        try {
-            val day = SimpleDateFormat("yyyyMMdd", Locale.US).format(Date())
-            if (prefs.getString("last_backup", "") == day) return
-            val name = "vicky_memory_backup_" + day + ".json"
-            val created = http(
-                "POST", "https://www.googleapis.com/drive/v3/files",
-                auth + mapOf("Content-Type" to "application/json"),
-                "{\"name\":\"" + name + "\",\"mimeType\":\"application/json\"}"
-            )
-            val bid = JSONObject(created).optString("id")
-            if (bid.isEmpty()) return
-            http(
-                "POST", "https://www.googleapis.com/upload/drive/v3/files/" + bid + "?uploadType=media",
-                auth + mapOf("Content-Type" to "application/json", "X-HTTP-Method-Override" to "PATCH"),
-                remote
-            )
-            prefs.edit().putString("last_backup", day).apply()
-        } catch (e: Exception) {
-        }
-    }
-
-    private fun driveSync(push: Boolean) {
-        if (guest || !prefs.getBoolean("drive_on", false)) return
-        if (driveBusy) {
-            if (push) drivePending = true
-            return
-        }
-        driveBusy = true
-        Thread {
-            var msg = ""
-            try {
-                val token = driveToken()
-                if (token == null) {
-                    msg = "DRIVE: permission needed - press CONNECT"
-                } else {
-                    val auth = mapOf("Authorization" to ("Bearer " + token))
-                    val q = Uri.encode("name='" + DRIVE_FILE_NAME + "' and trashed=false")
-                    val listUrl = "https://www.googleapis.com/drive/v3/files?spaces=drive&orderBy=modifiedTime%20desc&fields=files(id)&q=" + q
-                    val found = JSONObject(http("GET", listUrl, auth, null)).optJSONArray("files")
-                    val ids = ArrayList<String>()
-                    if (found != null) {
-                        for (i in 0 until minOf(found.length(), 5)) ids.add(found.getJSONObject(i).optString("id"))
-                    }
-
-                    // 1) PULL + MERGE: every copy found in Drive is merged into local data first
-                    var changed = false
-                    for (i in ids.indices) {
-                        val remote = http("GET", "https://www.googleapis.com/drive/v3/files/" + ids[i] + "?alt=media", auth, null)
-                        if (remote.isBlank()) continue
-                        if (i == 0) backupRemote(auth, remote)
-                        val c = onUi {
-                            val r = mergeRemote(remote)
-                            if (r) refreshAfterMerge()
-                            r
-                        }
-                        if (c) changed = true
-                    }
-
-                    // 2) PUSH the merged result (never reached if the pull above failed)
-                    var id = if (ids.isNotEmpty()) ids[0] else ""
-                    if (push || changed || id.isEmpty()) {
-                        if (id.isEmpty()) {
-                            val created = http(
-                                "POST", "https://www.googleapis.com/drive/v3/files",
-                                auth + mapOf("Content-Type" to "application/json"),
-                                "{\"name\":\"" + DRIVE_FILE_NAME + "\",\"mimeType\":\"application/json\"}"
-                            )
-                            id = JSONObject(created).optString("id")
-                        }
-                        val json = onUi { memoryJson() }
-                        http(
-                            "POST", "https://www.googleapis.com/upload/drive/v3/files/" + id + "?uploadType=media",
-                            auth + mapOf("Content-Type" to "application/json", "X-HTTP-Method-Override" to "PATCH"),
-                            json
-                        )
-                    }
-                    msg = "DRIVE: synced " + SimpleDateFormat("HH:mm", Locale.US).format(Date())
-                }
-            } catch (e: Exception) {
-                msg = "DRIVE error: " + (e.message ?: e.toString()).take(160)
-            }
-            runOnUiThread {
-                driveBusy = false
-                driveMsg = msg
-                refreshDriveLabel()
-                if (drivePending) {
-                    drivePending = false
-                    driveSync(true)
-                }
-            }
-        }.start()
+    private fun loadYtKey(): String? {
+        val s = prefs.getString("yt", null) ?: return null
+        return memory.decrypt(s)
     }
 
     @Suppress("DEPRECATION")
@@ -2597,124 +2369,8 @@ class MainActivity : Activity() {
                 packageManager.getPackageInfo(packageName, PackageManager.GET_SIGNATURES).signatures[0].toByteArray()
             }
             MessageDigest.getInstance("SHA-1").digest(sig).joinToString(":") { String.format("%02X", it) }
-        } catch (e: Exception) {
+        } catch (_: Exception) {
             "unknown"
         }
-    }
-
-    // ================= storage =================
-
-    private fun secretKey(): SecretKey {
-        val ks = KeyStore.getInstance("AndroidKeyStore")
-        ks.load(null)
-        val existing = ks.getKey(KEY_ALIAS, null)
-        if (existing is SecretKey) return existing
-        val gen = KeyGenerator.getInstance(KeyProperties.KEY_ALGORITHM_AES, "AndroidKeyStore")
-        gen.init(
-            KeyGenParameterSpec.Builder(
-                KEY_ALIAS,
-                KeyProperties.PURPOSE_ENCRYPT or KeyProperties.PURPOSE_DECRYPT
-            )
-                .setBlockModes(KeyProperties.BLOCK_MODE_GCM)
-                .setEncryptionPaddings(KeyProperties.ENCRYPTION_PADDING_NONE)
-                .setKeySize(256)
-                .build()
-        )
-        return gen.generateKey()
-    }
-
-    private fun encrypt(plain: String): String {
-        val c = Cipher.getInstance("AES/GCM/NoPadding")
-        c.init(Cipher.ENCRYPT_MODE, secretKey())
-        val enc = c.iv + c.doFinal(plain.toByteArray(Charsets.UTF_8))
-        return Base64.encodeToString(enc, Base64.NO_WRAP)
-    }
-
-    private fun decrypt(s: String): String? {
-        return try {
-            val b = Base64.decode(s, Base64.NO_WRAP)
-            val c = Cipher.getInstance("AES/GCM/NoPadding")
-            c.init(Cipher.DECRYPT_MODE, secretKey(), GCMParameterSpec(128, b.copyOfRange(0, 12)))
-            String(c.doFinal(b, 12, b.size - 12), Charsets.UTF_8)
-        } catch (e: Exception) {
-            null
-        }
-    }
-
-    private fun loadKey(): String? {
-        val s = prefs.getString("k", null) ?: return null
-        return decrypt(s)
-    }
-
-    private fun loadYtKey(): String? {
-        val s = prefs.getString("yt", null) ?: return null
-        return decrypt(s)
-    }
-
-    private fun loadHist() {
-        hist.clear()
-        val s = prefs.getString("hist", null) ?: return
-        val plain = decrypt(s) ?: return
-        try {
-            val arr = JSONArray(plain)
-            for (i in 0 until arr.length()) {
-                val o = arr.getJSONObject(i)
-                hist.add(HistEntry(o.optLong("t"), o.optString("q"), o.optString("a")))
-            }
-        } catch (e: Exception) {
-        }
-    }
-
-    private fun saveHist() {
-        val arr = JSONArray()
-        for (e in hist) {
-            arr.put(JSONObject().put("t", e.ts).put("q", e.q).put("a", e.a))
-        }
-        try {
-            prefs.edit().putString("hist", encrypt(arr.toString())).apply()
-        } catch (e: Exception) {
-        }
-    }
-
-    private fun loadNotes() {
-        notes.clear()
-        val s = prefs.getString("notes", null) ?: return
-        val plain = decrypt(s) ?: return
-        try {
-            val arr = JSONArray(plain)
-            for (i in 0 until arr.length()) notes.add(arr.optString(i))
-        } catch (e: Exception) {
-        }
-    }
-
-    private fun saveNotes() {
-        val arr = JSONArray()
-        for (n in notes) arr.put(n)
-        try {
-            prefs.edit().putString("notes", encrypt(arr.toString())).apply()
-        } catch (e: Exception) {
-        }
-    }
-
-    private fun loadTombs() {
-        delTs.clear()
-        delNotes.clear()
-        for (p in (prefs.getString("dels", "") ?: "").split(",")) {
-            val v = p.trim().toLongOrNull()
-            if (v != null) delTs.add(v)
-        }
-        for (p in (prefs.getString("ndels", "") ?: "").split(",")) {
-            if (p.isNotBlank()) delNotes.add(p.trim())
-        }
-    }
-
-    private fun saveTombs() {
-        val d = delTs.sorted().takeLast(1000)
-        delTs.clear()
-        delTs.addAll(d)
-        prefs.edit()
-            .putString("dels", d.joinToString(","))
-            .putString("ndels", delNotes.take(500).joinToString(","))
-            .apply()
     }
 }
