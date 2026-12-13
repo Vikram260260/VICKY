@@ -1,6 +1,7 @@
 package com.vicky.assistant
 
 import android.Manifest
+import android.app.Activity
 import android.app.AlertDialog
 import android.app.KeyguardManager
 import android.content.Context
@@ -10,12 +11,7 @@ import android.content.pm.PackageManager
 import android.content.res.Configuration
 import android.graphics.Canvas
 import android.graphics.Color
-import android.graphics.DashPathEffect
 import android.graphics.Paint
-import android.graphics.Path
-import android.graphics.RadialGradient
-import android.graphics.RectF
-import android.graphics.Shader
 import android.graphics.Typeface
 import android.graphics.drawable.GradientDrawable
 import android.media.AudioAttributes
@@ -24,7 +20,6 @@ import android.media.AudioTrack
 import android.net.Uri
 import android.os.Build
 import android.os.Bundle
-import android.os.SystemClock
 import android.provider.AlarmClock
 import android.provider.CalendarContract
 import android.speech.RecognitionListener
@@ -60,410 +55,217 @@ import kotlin.math.abs
 import kotlin.math.cos
 import kotlin.math.sin
 
-private const val DEFAULT_MODEL = "gemini-3.8-flash"
-private const val TTS_MODEL = "gemini-3.8-flash-lite-tts"
-private const val REQ_UNLOCK = 101
-private const val REQ_SETTINGS = 102
-private const val REQ_MIC = 103
-private const val REQ_HOST = 104
-private const val REQ_DRIVE = 105
-private const val ST_IDLE = 0
-private const val ST_LISTEN = 1
-private const val ST_THINK = 2
-private const val ST_SPEAK = 3
-private const val PANEL_NONE = 0
-private const val PANEL_SETTINGS = 1
-private const val PANEL_HISTORY = 2
+class ApiError(val code: Int, val body: String) : Exception("HTTP $code")
 
-private val MODEL_OPTIONS = listOf(
-    "gemini-3.8-flash",
-    "gemini-3.5-flash-lite",
-    "gemini-3.1-flash-lite",
-    "gemini-4-hydrogen",
-    "gemini-4-neon"
-)
-
-private val VOICE_LABELS = listOf(
-    "Male Voice 1", "Male Voice 2", "Male Voice 3",
-    "Male Indian 1", "Male Indian 2", "Male Indian 3",
-    "Female 1", "Female 2", "Female 3",
-    "Phone voice (offline)"
-)
-private val VOICE_NAMES = listOf("Orus", "Iapetus", "Puck", "Umbriel", "Algieba", "Charon", "Kore", "Aoede", "Sulafat", "")
-private val VOICE_STYLES = listOf(
-    "a calm, natural male voice",
-    "a clear, steady male voice",
-    "a friendly, relaxed male voice",
-    "a very soft, gentle, calm Indian male voice with a natural Indian accent",
-    "a smooth, warm, soft Indian male voice with a natural Indian accent",
-    "a deep, soft, composed Indian male voice with a natural Indian accent",
-    "a calm, natural female voice",
-    "a soft, gentle female voice",
-    "a warm, soft female voice",
-    ""
-)
-
-private val HIST_W = setOf("history", "हिस्ट्री", "इतिहास", "itihas")
-private val DEL_W = setOf(
-    "delete", "clear", "remove", "erase", "wipe",
-    "मिटा", "मिटाओ", "मिटाइए", "मिटाइये", "हटा", "हटाओ", "डिलीट", "साफ", "क्लियर",
-    "mita", "mitao", "hata", "hatao", "saaf", "saf"
-)
-private val GUEST_W = setOf("guest", "गेस्ट", "जेस्ट", "गेस्ट्स")
-private val MODE_W = setOf("mode", "मोड", "मूड", "mod")
-private val MAIN_W = setOf("main", "मेन", "मैन", "owner", "host", "होस्ट", "ओनर")
-private val NEVER_W = setOf("never", "off", "disable", "बंद", "band", "कभी", "kabhi")
-private val NOW_W = setOf("instant", "instantly", "immediate", "immediately", "तुरंत", "तुरन्त", "turant", "फौरन", "fauran")
-private val NUM_WORDS = mapOf(
-    "one" to 1, "two" to 2, "three" to 3, "four" to 4, "five" to 5, "six" to 6, "seven" to 7,
-    "eight" to 8, "nine" to 9, "ten" to 10, "fifteen" to 15, "twenty" to 20, "thirty" to 30,
-    "एक" to 1, "दो" to 2, "तीन" to 3, "चार" to 4, "पाँच" to 5, "पांच" to 5, "छह" to 6, "छः" to 6,
-    "सात" to 7, "आठ" to 8, "नौ" to 9, "दस" to 10, "पंद्रह" to 15, "पन्द्रह" to 15, "बीस" to 20, "तीस" to 30,
-    "ek" to 1, "do" to 2, "teen" to 3, "char" to 4, "paanch" to 5, "panch" to 5, "saat" to 7,
-    "aath" to 8, "nau" to 9, "das" to 10, "pandrah" to 15, "bees" to 20, "tees" to 30
-)
-
-private val ACTION_RE = Regex("\\[\\[ACTION\\s*(\\{.*?\\})\\s*\\]\\]", RegexOption.DOT_MATCHES_ALL)
-
-private val BASE_PROMPT = """
-You are VICKY, a personal AI voice assistant for one owner. You are calm, disciplined, precise and confident like a professional system.
-Language rule: always reply in the language the user wrote or spoke. Hindi in Devanagari gets Hindi in Devanagari. English gets English. Hinglish (Hindi in Roman letters, or mixed) gets natural Hinglish. Never switch language on your own.
-Do not greet or introduce yourself unless the user greets you first.
-Reply in plain text only. No markdown, no asterisks, no hash signs, no tables, because replies are shown in a simple text view and read aloud.
-Never mention the current date or time unless the user asks for it. When the user asks, use the date and time from the context line.
-If the user's message starts with [VOICE], first give a short answer of 2-3 sentences. Give the full detailed answer only when the user says "पूरा बताओ" or "full batao". Never mention the [VOICE] tag.
-Use Google Search, when it is available, for fresh facts such as news, prices, scores or weather, and mention the source briefly.
-Never ask for or repeat the user's API key or passwords.
-SYNC HONESTY RULE: You cannot directly read, write, upload, or delete Google Drive files yourself, and you must never invent folder names, file names, links, or fake sync confirmations. Never say data is synced, backed up, or uploaded unless SYNC STATUS explicitly shows it happened.
-PHONE ACTIONS: You CAN control this phone through the app. Never say you lack permission or ability for the actions below. When the user asks for one, begin your reply with one tag per action, each on its own line, exactly in this format: [[ACTION {json}]] and then one short confirmation sentence in the user's language.
-- Alarm or reminder within the next 24 hours: {"a":"alarm","h":17,"m":30,"label":"short text"}
-- Reminder at a later date and time: {"a":"reminder","title":"short text","iso":"2026-12-25T09:00"}
-- Timer: {"a":"timer","sec":300,"label":"short text"}
-- Play or open something on YouTube: {"a":"youtube","q":"hanuman chalisa","play":true}
-- Open an app: {"a":"open_app","name":"WhatsApp"} (use the English app name)
-- Open the phone dialer: {"a":"call","number":"+911234567890"}
-- Maps or place search: {"a":"maps","q":"nearest pharmacy"}
-- Web search: {"a":"web","q":"text"}
-- Guest mode on: {"a":"guest"}. Dark mode: {"a":"dark","on":true}. Auto-lock time: {"a":"lock","sec":300}
-- Remember or save a fact for the future. Use this whenever the user asks you to remember, save or keep something, for example "याद रखो", "सुरक्षित कर लो", "save this": {"a":"remember","text":"the fact written clearly"}
-Use the current local date and time from the context line to compute times. Use 24-hour hours. If a time is missing, ask for it in one short question. Use an action only when the user clearly asks for it.
-""".trimIndent()
-
-private val GUEST_PROMPT = """
-You are VICKY in Guest Mode, helping a temporary guest of the phone's owner.
-Reply in the language the guest uses. Hindi in Devanagari gets Hindi, English gets English, Hinglish gets Hinglish.
-Answer only general questions. Keep answers short and helpful. Plain text only, no markdown.
-Never reveal any personal information, past conversations, opinions, habits or secrets about the owner. If the guest asks about the owner, past chats or private data, politely refuse in the guest's language.
-Never mention the current date or time unless the guest asks for it.
-If the message starts with [VOICE], give a short 2-3 sentence answer and never mention the tag.
-""".trimIndent()
-
-private fun nowContext(): String {
-    val f = SimpleDateFormat("EEEE, d MMMM yyyy, h:mm a", Locale.ENGLISH)
-    return "Context (do not mention unless the user asks): the current local date and time is " + f.format(Date()) + "."
-}
-
-private fun lerpColor(a: Int, b: Int, f: Float): Int {
-    val r = Color.red(a) + ((Color.red(b) - Color.red(a)) * f).toInt()
-    val g = Color.green(a) + ((Color.green(b) - Color.green(a)) * f).toInt()
-    val bl = Color.blue(a) + ((Color.blue(b) - Color.blue(a)) * f).toInt()
-    return Color.rgb(r, g, bl)
-}
-
-private fun lighten(c: Int): Int = lerpColor(c, Color.WHITE, 0.55f)
-
-private class ApiError(val code: Int, val body: String) : Exception(body)
-
-private object Pal {
+object Pal {
     var dark = true
-    var accent = 0
-    var bg = 0
-    var panel = 0
-    var card = 0
-    var field = 0
-    var border = 0
-    var text = 0
-    var dim = 0
-    var onAccent = 0
-    var userBg = 0
-    var userBorder = 0
-    var aiBg = 0
-    var aiBorder = 0
-    val gold = Color.parseColor("#F5C451")
-    val green = Color.parseColor("#00E59B")
-    val amber = Color.parseColor("#FFAA00")
-    val red = Color.parseColor("#FB7185")
-
-    fun alpha(c: Int, a: Int): Int = Color.argb(a, Color.red(c), Color.green(c), Color.blue(c))
+    var bg = Color.parseColor("#060B14")
+    var panel = Color.parseColor("#0D1626")
+    var card = Color.parseColor("#111D30")
+    var field = Color.parseColor("#0A1220")
+    var border = Color.parseColor("#1E3A5F")
+    var accent = Color.parseColor("#38BDF8")
+    var onAccent = Color.parseColor("#04101D")
+    var text = Color.parseColor("#E2E8F0")
+    var dim = Color.parseColor("#7C93B0")
+    var green = Color.parseColor("#34D399")
+    var amber = Color.parseColor("#FBBF24")
+    var red = Color.parseColor("#F87171")
+    var gold = Color.parseColor("#F59E0B")
+    var userBg = Color.parseColor("#162844")
+    var userBorder = Color.parseColor("#2B548A")
+    var aiBg = Color.parseColor("#0E1A2E")
+    var aiBorder = Color.parseColor("#1D3557")
 
     fun setup(isDark: Boolean) {
         dark = isDark
-        val base = Color.parseColor("#00D2FF")
-        accent = if (isDark) base else lerpColor(base, Color.BLACK, 0.3f)
-        bg = Color.parseColor(if (isDark) "#020813" else "#EEF4FA")
-        panel = if (isDark) Color.argb(184, 6, 20, 42) else Color.argb(235, 255, 255, 255)
-        card = Color.parseColor(if (isDark) "#0A1D38" else "#FFFFFF")
-        field = if (isDark) Color.argb(204, 2, 8, 19) else Color.parseColor("#FFFFFF")
-        border = alpha(accent, 90)
-        text = Color.parseColor(if (isDark) "#E0F7FF" else "#0B1B2E")
-        dim = if (isDark) alpha(accent, 175) else Color.parseColor("#55697F")
-        onAccent = Color.parseColor(if (isDark) "#020813" else "#FFFFFF")
-        userBg = alpha(accent, 60)
-        userBorder = alpha(accent, 120)
-        aiBg = if (isDark) Color.argb(153, 8, 51, 68) else Color.parseColor("#FFFFFF")
-        aiBorder = alpha(accent, 80)
+        if (isDark) {
+            bg = Color.parseColor("#060B14")
+            panel = Color.parseColor("#0D1626")
+            card = Color.parseColor("#111D30")
+            field = Color.parseColor("#0A1220")
+            border = Color.parseColor("#1E3A5F")
+            accent = Color.parseColor("#38BDF8")
+            onAccent = Color.parseColor("#04101D")
+            text = Color.parseColor("#E2E8F0")
+            dim = Color.parseColor("#7C93B0")
+            green = Color.parseColor("#34D399")
+            amber = Color.parseColor("#FBBF24")
+            red = Color.parseColor("#F87171")
+            gold = Color.parseColor("#F59E0B")
+            userBg = Color.parseColor("#162844")
+            userBorder = Color.parseColor("#2B548A")
+            aiBg = Color.parseColor("#0E1A2E")
+            aiBorder = Color.parseColor("#1D3557")
+        } else {
+            bg = Color.parseColor("#F1F5F9")
+            panel = Color.parseColor("#FFFFFF")
+            card = Color.parseColor("#F8FAFC")
+            field = Color.parseColor("#EFF6FF")
+            border = Color.parseColor("#CBD5E1")
+            accent = Color.parseColor("#0284C7")
+            onAccent = Color.WHITE
+            text = Color.parseColor("#0F172A")
+            dim = Color.parseColor("#64748B")
+            green = Color.parseColor("#059669")
+            amber = Color.parseColor("#D97706")
+            red = Color.parseColor("#DC2626")
+            gold = Color.parseColor("#B45309")
+            userBg = Color.parseColor("#E0F2FE")
+            userBorder = Color.parseColor("#7DD3FC")
+            aiBg = Color.parseColor("#F8FAFC")
+            aiBorder = Color.parseColor("#CBD5E1")
+        }
+    }
+
+    fun alpha(color: Int, a: Int): Int {
+        return Color.argb(a.coerceIn(0, 255), Color.red(color), Color.green(color), Color.blue(color))
     }
 }
 
-private class ArcView(ctx: Context) : View(ctx) {
-    var state = ST_IDLE
+class ArcView(context: Context) : View(context) {
+    var state = 0
     var mood = 0
-    var level = 0.05f
-    private var smooth = 0.05f
-    private var cur = Pal.accent
-    private val line = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-        style = Paint.Style.STROKE
-        strokeCap = Paint.Cap.ROUND
-    }
-    private val fill = Paint(Paint.ANTI_ALIAS_FLAG)
-    private val txt = Paint(Paint.ANTI_ALIAS_FLAG)
-    private val tfMed = Typeface.create("sans-serif-medium", Typeface.NORMAL)
-    private val tfBold = Typeface.create("sans-serif-medium", Typeface.BOLD)
-    private val tfMono = Typeface.create(Typeface.MONOSPACE, Typeface.BOLD)
-    private val path = Path()
-    private val rect = RectF()
-    private val nodeLon = floatArrayOf(0f, 28f, 55f, 83f, 110f, 140f, 165f, 195f, 225f, 250f, 280f, 310f, 335f, 355f)
-    private val nodeLat = floatArrayOf(10f, -35f, 40f, -10f, 55f, -50f, 15f, 35f, -25f, 5f, -55f, 45f, -15f, 60f)
-    private val px = FloatArray(14)
-    private val py = FloatArray(14)
-    private val pz = FloatArray(14)
-
-    private fun arcAt(canvas: Canvas, cx: Float, cy: Float, r: Float, start: Float, sweep: Float) {
-        rect.set(cx - r, cy - r, cx + r, cy + r)
-        canvas.drawArc(rect, start, sweep, false, line)
-    }
-
-    private fun dotAt(canvas: Canvas, cx: Float, cy: Float, r: Float, deg: Float, dr: Float) {
-        val a = Math.toRadians(deg.toDouble())
-        canvas.drawCircle(cx + r * cos(a).toFloat(), cy + r * sin(a).toFloat(), dr, fill)
-    }
-
-    private fun tickAt(canvas: Canvas, cx: Float, cy: Float, r: Float, deg: Float, len: Float) {
-        val a = Math.toRadians(deg.toDouble())
-        val ca = cos(a).toFloat()
-        val sa = sin(a).toFloat()
-        canvas.drawLine(cx + (r - len) * ca, cy + (r - len) * sa, cx + (r + len) * ca, cy + (r + len) * sa, line)
-    }
-
-    private fun ringText(canvas: Canvas, cx: Float, cy: Float, r: Float, top: Boolean, s: String, size: Float) {
-        val sweepDeg = 62f
-        path.reset()
-        rect.set(cx - r, cy - r, cx + r, cy + r)
-        if (top) path.addArc(rect, 270f - sweepDeg / 2f, sweepDeg) else path.addArc(rect, 90f + sweepDeg / 2f, -sweepDeg)
-        val arcLen = (Math.PI * r * sweepDeg / 180.0).toFloat()
-        txt.textSize = size
-        var w = txt.measureText(s)
-        if (w > arcLen * 0.92f) {
-            txt.textSize = size * arcLen * 0.92f / w
-            w = txt.measureText(s)
-        }
-        canvas.drawTextOnPath(s, path, maxOf(0f, (arcLen - w) / 2f), txt.textSize * 0.35f, txt)
-    }
+    var level = 0.1f
+    private var phase = 0f
+    private val paint = Paint(Paint.ANTI_ALIAS_FLAG)
 
     override fun onDraw(canvas: Canvas) {
         super.onDraw(canvas)
-        val w = width.toFloat()
-        val h = height.toFloat()
-        val cx = w / 2f
-        val cy = h / 2f
-        val rr = minOf(w, h) / 2f
-        val t = (SystemClock.uptimeMillis() % 1000000L) / 1000f
+        val cx = width / 2f
+        val cy = height / 2f
+        val baseR = minOf(width, height) * 0.28f
 
-        val target = when {
-            state == ST_LISTEN -> Pal.green
-            state == ST_THINK -> Pal.amber
-            mood == 1 -> Pal.green
+        val col = when {
+            state == 1 -> Pal.green
+            state == 2 -> Pal.amber
             mood == 2 -> Pal.red
             mood == 3 -> Pal.gold
             else -> Pal.accent
         }
-        cur = lerpColor(cur, target, 0.08f)
-        val c = cur
-        val hi = if (Pal.dark) lighten(c) else lerpColor(c, Color.BLACK, 0.2f)
-        val base = rr * 0.0065f
 
-        val tgt = when (state) {
-            ST_LISTEN -> level
-            ST_SPEAK -> 0.4f + 0.3f * abs(sin(t * 7f))
-            ST_THINK -> 0.15f
-            else -> 0.05f
-        }
-        smooth += (tgt - smooth) * 0.2f
+        val pulse = if (state == 1) (level * 22f) else (sin(phase) * 6f)
 
-        fill.shader = RadialGradient(
-            cx, cy, rr,
-            intArrayOf(Pal.alpha(c, 50), Pal.alpha(c, 0)),
-            floatArrayOf(0.45f, 1f), Shader.TileMode.CLAMP
-        )
-        canvas.drawCircle(cx, cy, rr, fill)
-        fill.shader = null
+        paint.style = Paint.Style.STROKE
+        paint.strokeWidth = 3f
+        paint.color = Pal.alpha(col, 65)
+        canvas.drawCircle(cx, cy, baseR + 28f + pulse * 0.5f, paint)
 
-        line.pathEffect = null
-        line.strokeWidth = base * 1.6f
-        line.color = Pal.alpha(c, 120)
-        canvas.drawCircle(cx, cy, rr * 0.985f, line)
-        line.strokeWidth = base
-        line.color = Pal.alpha(c, 70)
-        canvas.drawCircle(cx, cy, rr * 0.92f, line)
+        paint.strokeWidth = 6f
+        paint.color = Pal.alpha(col, 140)
+        canvas.drawCircle(cx, cy, baseR + 12f + pulse * 0.3f, paint)
 
-        line.strokeWidth = base * 2f
-        line.color = Pal.alpha(c, 210)
-        arcAt(canvas, cx, cy, rr * 0.86f, 125f, 110f)
-        arcAt(canvas, cx, cy, rr * 0.86f, 305f, 110f)
-        line.strokeWidth = base
-        line.color = Pal.alpha(c, 130)
-        arcAt(canvas, cx, cy, rr * 0.80f, 150f, 60f)
-        arcAt(canvas, cx, cy, rr * 0.80f, 330f, 60f)
-        fill.color = c
-        for (d in floatArrayOf(125f, 235f, 305f, 55f)) {
-            dotAt(canvas, cx, cy, rr * 0.86f, d, rr * 0.03f)
+        paint.style = Paint.Style.FILL
+        paint.color = Pal.alpha(col, 32)
+        canvas.drawCircle(cx, cy, baseR, paint)
+
+        paint.style = Paint.Style.STROKE
+        paint.strokeWidth = 5f
+        paint.color = col
+        canvas.drawCircle(cx, cy, baseR, paint)
+
+        val dots = 12
+        paint.style = Paint.Style.FILL
+        for (i in 0 until dots) {
+            val ang = phase + (i * (2.0 * Math.PI / dots)).toFloat()
+            val r = baseR + 20f
+            val dx = cx + cos(ang) * r
+            val dy = cy + sin(ang) * r
+            paint.color = Pal.alpha(col, if (i % 2 == 0) 200 else 90)
+            canvas.drawCircle(dx, dy, if (i % 2 == 0) 4.5f else 3f, paint)
         }
 
-        txt.typeface = tfMed
-        txt.letterSpacing = 0.14f
-        txt.textAlign = Paint.Align.LEFT
-        txt.color = if (Pal.dark) hi else c
-        txt.setShadowLayer(0f, 0f, 0f, 0)
-        ringText(canvas, cx, cy, rr * 0.86f, true, "PERSONAL ASSISTANT", rr * 0.075f)
-        ringText(canvas, cx, cy, rr * 0.86f, false, "PERSONAL ASSISTANT", rr * 0.075f)
-
-        line.strokeWidth = base
-        line.color = Pal.alpha(c, 110)
-        line.pathEffect = DashPathEffect(floatArrayOf(base * 2f, base * 5f), t * base * 6f)
-        canvas.drawCircle(cx, cy, rr * 0.60f, line)
-        line.pathEffect = null
-
-        line.strokeWidth = base
-        val x0 = rr * 0.48f
-        val x1 = rr * 0.93f
-        for (k in 0 until 6) {
-            line.color = Pal.alpha(c, 190 - k * 20)
-            for (side in 0 until 2) {
-                val sg = if (side == 0) -1f else 1f
-                path.reset()
-                for (i in 0..48) {
-                    val u = i / 48f
-                    val x = cx + sg * (x0 + (x1 - x0) * u)
-                    val env = sin(Math.PI * u).toFloat()
-                    val amp = rr * (0.03f + 0.30f * smooth) * env * (1f - k * 0.1f)
-                    val y = cy + amp * sin(u * (7.0 + k * 1.3) + t * (3.0 + k * 0.6) + k).toFloat()
-                    if (i == 0) path.moveTo(x, y) else path.lineTo(x, y)
-                }
-                canvas.drawPath(path, line)
-            }
+        phase += when (state) {
+            1 -> 0.09f
+            2 -> 0.13f
+            3 -> 0.08f
+            else -> 0.03f
         }
-
-        val gs = t * (if (state == ST_THINK) 70f else 10f)
-        line.strokeWidth = base * 2.2f
-        line.color = Pal.alpha(Pal.gold, 230)
-        arcAt(canvas, cx, cy, rr * 0.70f, 195f + gs, 75f)
-        arcAt(canvas, cx, cy, rr * 0.70f, 15f + gs, 75f)
-        fill.color = Pal.gold
-        dotAt(canvas, cx, cy, rr * 0.70f, 195f + gs, rr * 0.03f)
-        dotAt(canvas, cx, cy, rr * 0.70f, 15f + gs, rr * 0.03f)
-        line.strokeWidth = base * 1.6f
-        tickAt(canvas, cx, cy, rr * 0.70f, 270f + gs, rr * 0.025f)
-        tickAt(canvas, cx, cy, rr * 0.70f, 90f + gs, rr * 0.025f)
-
-        val rs = rr * 0.47f * (1f + 0.015f * sin(t * 2.2f) + 0.05f * smooth)
-        fill.shader = RadialGradient(
-            cx - rs * 0.3f, cy - rs * 0.3f, rs * 1.5f,
-            intArrayOf(Pal.alpha(hi, 110), Pal.alpha(c, 45), Pal.alpha(c, 12)),
-            floatArrayOf(0f, 0.55f, 1f), Shader.TileMode.CLAMP
-        )
-        canvas.drawCircle(cx, cy, rs, fill)
-        fill.shader = null
-        line.strokeWidth = base * 2f
-        line.color = Pal.alpha(c, 170)
-        canvas.drawCircle(cx, cy, rs, line)
-
-        val spin = t * (if (state == ST_THINK) 60f else 22f)
-        line.strokeWidth = base * 0.8f
-        line.color = Pal.alpha(c, 80)
-        for (k in 0 until 8) {
-            val ph = Math.toRadians((spin + k * 22.5f).toDouble())
-            val rx = (rs * abs(cos(ph))).toFloat()
-            rect.set(cx - rx, cy - rs, cx + rx, cy + rs)
-            canvas.drawOval(rect, line)
-        }
-        for (lat in intArrayOf(-60, -30, 0, 30, 60)) {
-            val la = Math.toRadians(lat.toDouble())
-            val yy = cy + rs * sin(la).toFloat()
-            val rx = rs * cos(la).toFloat()
-            val ry = rx * 0.22f
-            rect.set(cx - rx, yy - ry, cx + rx, yy + ry)
-            canvas.drawOval(rect, line)
-        }
-
-        val rot = Math.toRadians((spin * 1.3f).toDouble())
-        for (i in nodeLon.indices) {
-            val lo = Math.toRadians(nodeLon[i].toDouble()) + rot
-            val la = Math.toRadians(nodeLat[i].toDouble())
-            px[i] = cx + rs * (cos(la) * sin(lo)).toFloat()
-            py[i] = cy + rs * sin(la).toFloat()
-            pz[i] = (cos(la) * cos(lo)).toFloat()
-        }
-        line.strokeWidth = base * 0.9f
-        line.color = Pal.alpha(hi, 110)
-        for (i in nodeLon.indices) {
-            val j = (i + 3) % nodeLon.size
-            if (pz[i] > 0f && pz[j] > 0f) {
-                canvas.drawLine(px[i], py[i], px[j], py[j], line)
-            }
-        }
-        for (i in nodeLon.indices) {
-            fill.color = Pal.alpha(hi, if (pz[i] > 0f) 255 else 90)
-            canvas.drawCircle(px[i], py[i], rr * (0.011f + 0.012f * maxOf(0f, pz[i])), fill)
-        }
-
-        for (o in 0 until 2) {
-            canvas.save()
-            canvas.rotate((if (o == 0) 28f else -28f) + t * (if (o == 0) 5f else -4f), cx, cy)
-            rect.set(cx - rr * 0.66f, cy - rr * 0.28f, cx + rr * 0.66f, cy + rr * 0.28f)
-            line.strokeWidth = base * 1.2f
-            line.color = Pal.alpha(hi, 150)
-            canvas.drawOval(rect, line)
-            val a = (t * (if (o == 0) 0.9f else -0.7f) + o * 2.1f).toDouble()
-            fill.color = hi
-            canvas.drawCircle(cx + rr * 0.66f * cos(a).toFloat(), cy + rr * 0.28f * sin(a).toFloat(), rr * 0.022f, fill)
-            canvas.restore()
-        }
-
-        txt.typeface = tfBold
-        txt.letterSpacing = 0.12f
-        txt.textAlign = Paint.Align.CENTER
-        txt.textSize = rr * 0.20f
-        txt.color = if (Pal.dark) Color.WHITE else c
-        txt.setShadowLayer(rr * 0.09f, 0f, 0f, c)
-        canvas.drawText("VICKY", cx, cy + rr * 0.07f, txt)
-        txt.setShadowLayer(0f, 0f, 0f, 0)
-        txt.typeface = tfMono
-        txt.letterSpacing = 0.1f
-        txt.textSize = rr * 0.055f
-        txt.color = Pal.alpha(hi, 220)
-        val lab = when (state) {
-            ST_LISTEN -> "LISTENING"
-            ST_THINK -> "THINKING"
-            ST_SPEAK -> "SPEAKING"
-            else -> "TAP TO SPEAK"
-        }
-        canvas.drawText(lab, cx, cy + rr * 0.20f, txt)
-
         postInvalidateOnAnimation()
     }
 }
 
 class MainActivity : Activity() {
+
+    companion object {
+        private const val ST_IDLE = 0
+        private const val ST_LISTEN = 1
+        private const val ST_THINK = 2
+        private const val ST_SPEAK = 3
+
+        private const val PANEL_NONE = 0
+        private const val PANEL_SETTINGS = 1
+        private const val PANEL_HISTORY = 2
+
+        private const val REQ_UNLOCK = 101
+        private const val REQ_SETTINGS = 102
+        private const val REQ_HOST = 103
+        private const val REQ_MIC = 104
+        private const val REQ_DRIVE = 105
+
+        private const val DEFAULT_MODEL = "gemini-2.5-flash"
+        private const val TTS_MODEL = "gemini-2.5-flash-preview-tts"
+
+        private val MODEL_OPTIONS = listOf(
+            "gemini-2.5-flash",
+            "gemini-2.5-pro",
+            "gemini-2.0-flash"
+        )
+
+        private val VOICE_LABELS = listOf(
+            "Zephyr (Bright)",
+            "Puck (Upbeat)",
+            "Charon (Deep)",
+            "Phone Default TTS"
+        )
+
+        private val VOICE_NAMES = listOf("Zephyr", "Puck", "Charon", "PHONE")
+        private val VOICE_STYLES = listOf(
+            "clear, warm, helpful assistant",
+            "energetic, friendly, natural assistant",
+            "calm, deep, composed assistant",
+            ""
+        )
+
+        private val ACTION_RE = Regex("\[ACTION\](\{.*?\})\[/ACTION\]", RegexOption.DOT_MATCHES_ALL)
+
+        private val NEVER_W = setOf("never", "off", "disable", "कभी", "बंद")
+        private val NOW_W = setOf("instant", "immediately", "now", "तुरंत", "अभी")
+        private val MAIN_W = setOf("main", "host", "owner", "मुख्य", "होस्ट")
+        private val GUEST_W = setOf("guest", "गेस्ट")
+        private val MODE_W = setOf("mode", "मोड")
+        private val HIST_W = setOf("history", "हिस्ट्री", "इतिहास")
+        private val DEL_W = setOf("delete", "clear", "erase", "मिटा", "मिटाओ", "डिलीट", "साफ")
+
+        private val NUM_WORDS = mapOf(
+            "one" to 1, "two" to 2, "three" to 3, "four" to 4, "five" to 5,
+            "ten" to 10, "fifteen" to 15, "twenty" to 20, "thirty" to 30,
+            "एक" to 1, "दो" to 2, "तीन" to 3, "चार" to 4, "पांच" to 5, "पाँच" to 5,
+            "दस" to 10, "पंद्रह" to 15, "बीस" to 20, "तीस" to 30
+        )
+
+        private const val BASE_PROMPT = """
+You are VICKY, a crisp, helpful personal assistant for Android.
+Reply in the user's language (Hindi/Hinglish or English). Keep spoken replies clear, concise, and natural.
+When the user asks to perform a phone action, append one or more action tags at the very end of your response:
+- Set alarm: [ACTION]{"a":"alarm","h":7,"m":30,"label":"Wake up"}[/ACTION]
+- Set timer: [ACTION]{"a":"timer","sec":300,"label":"Tea"}[/ACTION]
+- Reminder: [ACTION]{"a":"reminder","title":"Call","iso":"2026-12-13T18:00"}[/ACTION]
+- Play/search YouTube: [ACTION]{"a":"youtube","q":"song name","play":true}[/ACTION]
+- Open app: [ACTION]{"a":"open_app","name":"WhatsApp"}[/ACTION]
+- Dial number: [ACTION]{"a":"call","number":"1234567890"}[/ACTION]
+- Maps search: [ACTION]{"a":"maps","q":"nearest metro station"}[/ACTION]
+- Web search: [ACTION]{"a":"web","q":"weather today"}[/ACTION]
+- Guest mode: [ACTION]{"a":"guest"}[/ACTION]
+- Dark/Light theme: [ACTION]{"a":"dark","on":true}[/ACTION]
+- Auto-lock seconds: [ACTION]{"a":"lock","sec":300}[/ACTION]
+- Remember fact: [ACTION]{"a":"remember","text":"User prefers black coffee"}[/ACTION]
+"""
+
+        private const val GUEST_PROMPT = """
+You are VICKY in GUEST MODE. Be polite and helpful, but do NOT reveal private owner memory notes or personal history.
+"""
+    }
 
     private lateinit var prefs: SharedPreferences
     private lateinit var memory: MemoryStore
@@ -471,16 +273,18 @@ class MainActivity : Activity() {
 
     private lateinit var mainLayout: LinearLayout
     private lateinit var topArea: LinearLayout
-    private lateinit var arc: ArcView
     private lateinit var statusPill: TextView
+    private lateinit var arc: ArcView
     private lateinit var micBtn: TextView
-    private lateinit var langBtn: TextView
-    private lateinit var gearBtn: TextView
     private lateinit var guestBadge: TextView
     private lateinit var hostBtn: TextView
-    private lateinit var chatBox: LinearLayout
+    private lateinit var langBtn: TextView
+    private lateinit var gearBtn: TextView
+
     private lateinit var scroll: ScrollView
+    private lateinit var chatBox: LinearLayout
     private lateinit var input: EditText
+
     private lateinit var settingsScroll: ScrollView
     private lateinit var settingsBox: LinearLayout
     private lateinit var historyPanel: LinearLayout
@@ -492,127 +296,121 @@ class MainActivity : Activity() {
     private var notesField: EditText? = null
     private var driveLabelView: TextView? = null
 
-    private var recognizer: SpeechRecognizer? = null
-    private var tts: TextToSpeech? = null
-    private var ttsReady = false
-    private var ttsBlocked = false
-    private var audioTrack: AudioTrack? = null
-    private var speakToken = 0
-    private var typeToken = 0
     private var state = ST_IDLE
     private var mood = 0
-    private var listening = false
-    private var sendBusy = false
-    private var unlocked = false
-    private var authInProgress = false
-    private var skipNextLock = false
-    private var resumed = false
-    private var pausedAt = 0L
-    private var lockMs = 60000L
-    private var guest = false
     private var panel = PANEL_NONE
     private var langTag = "hi-IN"
-    private var idleTimeouts = 0
     private var driveMsg = "DRIVE: NOT CONNECTED"
 
-    private val history = ArrayList<Pair<Boolean, String>>()
-    private val shown = ArrayList<Pair<Boolean, String>>()
+    private var guest = false
+    private var lockMs = 60000L
+    private var unlocked = false
+    private var pausedAt = 0L
+    private var resumed = false
+    private var authInProgress = false
+    private var skipNextLock = false
 
-    // ================= lifecycle =================
+    private var sendBusy = false
+    private var listening = false
+    private var idleTimeouts = 0
+    private var speakToken = 0
+    private var typeToken = 0
+    private var ttsBlocked = false
+    private var ttsReady = false
+
+    private var recognizer: SpeechRecognizer? = null
+    private var tts: TextToSpeech? = null
+    private var audioTrack: AudioTrack? = null
+
+    private val shown = ArrayList<Pair<Boolean, String>>()
+    private val history = ArrayList<Pair<Boolean, String>>()
+
+    private fun nowContext(): String {
+        val fmt = SimpleDateFormat("EEEE, d MMMM yyyy, h:mm a", Locale.ENGLISH)
+        return "CURRENT DATE & TIME: " + fmt.format(Date())
+    }
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         prefs = getSharedPreferences("vicky_prefs", MODE_PRIVATE)
-        memory = MemoryStore(this)
+        memory = MemoryStore(prefs)
         drive = DriveSync(
             activity = this,
-            store = memory,
-            isGuest = { guest },
-            onMergedUi = { refreshAfterMerge() },
-            onStatusChanged = { st ->
-                driveMsg = st
-                driveLabelView?.text = st
+            prefs = prefs,
+            memory = memory,
+            authRequestCode = REQ_DRIVE,
+            onStatus = { msg ->
+                driveMsg = msg
+                driveLabelView?.text = msg
             },
-            onAuthResolutionNeeded = { intent ->
-                try {
-                    val pi = intent.getParcelableExtra<android.app.PendingIntent>("pending_intent")
-                    if (pi != null) {
-                        skipNextLock = true
-                        startIntentSenderForResult(pi.intentSender, REQ_DRIVE, null, 0, 0, 0)
-                    }
-                } catch (_: Exception) {
-                }
-            },
-            onAuthFailedDialog = { msg -> drive.showErrorAlert(msg) },
-            sha1Provider = { signatureSha1() }
+            onMerged = {
+                refreshAfterMerge()
+            }
         )
 
-        langTag = prefs.getString("lang", "hi-IN") ?: "hi-IN"
-        lockMs = prefs.getLong("lock_ms", 60000L)
         guest = prefs.getBoolean("guest", false)
-        driveMsg = if (drive.isConnected()) "DRIVE: CONNECTED" else "DRIVE: NOT CONNECTED"
-        memory.setSyncStatusOnly(driveMsg)
+        lockMs = prefs.getLong("lock_ms", 60000L)
+        langTag = prefs.getString("lang", "hi-IN") ?: "hi-IN"
+        unlocked = guest || lockMs < 0L
+        if (drive.isConnected()) {
+            driveMsg = "DRIVE: CONNECTED • " + memory.syncStatusSummary()
+        }
 
-        if (!guest) restoreContext()
+        tts = TextToSpeech(this) { status ->
+            ttsReady = (status == TextToSpeech.SUCCESS)
+        }
+
         applyTheme()
         setContentView(buildUi())
-        tts = TextToSpeech(this) { st -> ttsReady = (st == TextToSpeech.SUCCESS) }
+        restoreContext()
         applyMode()
         setState(ST_IDLE)
         refreshLockUi()
-        mainLayout.requestFocus()
+
+        if (!unlocked && !authInProgress) {
+            authenticate(REQ_UNLOCK)
+        } else if (!guest && loadKey() == null) {
+            showPanel(PANEL_SETTINGS)
+        } else if (!guest && drive.isConnected()) {
+            drive.syncNow(pushIfNeeded = memory.isDirty())
+        }
     }
 
     override fun onResume() {
         super.onResume()
         resumed = true
-        if (authInProgress) return
-        if (skipNextLock) {
-            skipNextLock = false
-            return
-        }
-        if (guest || lockMs < 0L) {
-            unlocked = true
-            refreshLockUi()
-            if (!guest && loadKey() == null && panel == PANEL_NONE) {
-                showPanel(PANEL_SETTINGS)
-            } else if (!guest && drive.isConnected()) {
-                drive.syncNow(pushIfNeeded = memory.isDirty())
+        if (!guest && lockMs >= 0L && pausedAt > 0L && !skipNextLock && !authInProgress) {
+            val elapsed = System.currentTimeMillis() - pausedAt
+            if (elapsed >= lockMs) {
+                unlocked = false
+                refreshLockUi()
+                authenticate(REQ_UNLOCK)
             }
-            return
         }
-        if (!unlocked || System.currentTimeMillis() - pausedAt > lockMs) {
-            unlocked = false
-            showPanel(PANEL_NONE)
-            refreshLockUi()
-            authenticate(REQ_UNLOCK)
-        } else if (!guest && drive.isConnected() && memory.isDirty()) {
-            drive.syncNow(pushIfNeeded = true)
-        }
+        skipNextLock = false
     }
 
     override fun onPause() {
         super.onPause()
         resumed = false
         pausedAt = System.currentTimeMillis()
-        stopEverything()
-        if (!guest && drive.isConnected() && memory.isDirty()) {
-            drive.syncNow(pushIfNeeded = true)
-        }
+        recognizer?.cancel()
+        listening = false
+        if (state == ST_LISTEN) setState(ST_IDLE)
     }
 
     override fun onDestroy() {
         super.onDestroy()
+        stopSpeakingQuiet()
         recognizer?.destroy()
-        tts?.stop()
         tts?.shutdown()
     }
 
     @Suppress("DEPRECATION")
     override fun onBackPressed() {
-        when {
-            panel == PANEL_HISTORY -> showPanel(PANEL_SETTINGS)
-            panel == PANEL_SETTINGS && loadKey() != null -> closeSettings()
+        when (panel) {
+            PANEL_HISTORY -> showPanel(PANEL_SETTINGS)
+            PANEL_SETTINGS -> closeSettings()
             else -> super.onBackPressed()
         }
     }
@@ -1056,7 +854,8 @@ class MainActivity : Activity() {
         nt.inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_FLAG_MULTI_LINE
         nt.minLines = 3
         nt.gravity = Gravity.TOP
-        nt.setText(memory.getNotesSnapshot().joinToString("\n"))
+        nt.setText(memory.getNotesSnapshot().joinToString("
+"))
         notesField = nt
         add(nt, 6)
         add(label("Say: “याद रखो कि …” / “remember that …”", 10f, Pal.dim, false), 6)
@@ -1157,7 +956,8 @@ class MainActivity : Activity() {
             conB.setOnClickListener { drive.requestConnect() }
             add(conB, 8)
         }
-        val diag = label("APP: " + packageName + "\nSHA-1: " + signatureSha1(), 10f, Pal.dim, false)
+        val diag = label("APP: " + packageName + "
+SHA-1: " + signatureSha1(), 10f, Pal.dim, false)
         diag.setTextIsSelectable(true)
         add(diag, 8)
 
@@ -1550,8 +1350,8 @@ class MainActivity : Activity() {
 
     private fun clean(s: String): String {
         var t = s.replace("**", "").replace("__", "").replace("`", "")
-        t = t.replace(Regex("(?m)^\\s*[*-]\\s+"), "• ")
-        t = t.replace(Regex("(?m)^#+\\s*"), "")
+        t = t.replace(Regex("(?m)^\s*[*-]\s+"), "• ")
+        t = t.replace(Regex("(?m)^#+\s*"), "")
         return t.trim()
     }
 
@@ -1621,7 +1421,7 @@ class MainActivity : Activity() {
     private fun normalize(s: String): String {
         val sb = StringBuilder()
         for (ch in s.lowercase(Locale.ROOT)) {
-            if (ch in '\u0966'..'\u096F') sb.append('0' + (ch - '\u0966')) else sb.append(ch)
+            if (ch in '०'..'९') sb.append('0' + (ch - '०')) else sb.append(ch)
         }
         return sb.toString()
     }
@@ -1671,7 +1471,7 @@ class MainActivity : Activity() {
 
     private fun localCommand(raw: String): String? {
         val t = normalize(raw).trim()
-        val hi = raw.any { it in '\u0900'..'\u097F' }
+        val hi = raw.any { it in 'ऀ'..'ॿ' }
         fun r(h: String, e: String): String = if (hi) h else e
 
         if (!guest) {
@@ -1711,7 +1511,7 @@ class MainActivity : Activity() {
             }
         }
 
-        val tokens = t.split(Regex("[\\s,.।!?\"“”']+")).filter { it.isNotEmpty() }
+        val tokens = t.split(Regex("[\s,.।!?"“”']+")).filter { it.isNotEmpty() }
         if (tokens.isEmpty() || tokens.size > 10) return null
 
         if (isTimeQuery(t)) {
@@ -2035,7 +1835,8 @@ class MainActivity : Activity() {
         val sb = StringBuilder()
         for (ch in text) {
             sb.append(ch)
-            val end = ch == '.' || ch == '।' || ch == '?' || ch == '!' || ch == '\n'
+            val end = ch == '.' || ch == '।' || ch == '?' || ch == '!' || ch == '
+'
             if ((end && sb.length > minLen) || sb.length > maxLen) {
                 val part = sb.toString().trim()
                 if (part.isNotEmpty()) out.add(part)
@@ -2069,7 +1870,7 @@ class MainActivity : Activity() {
             setState(ST_IDLE)
             return
         }
-        val hindi = text.any { it in '\u0900'..'\u097F' }
+        val hindi = text.any { it in 'ऀ'..'ॿ' }
         engine.setLanguage(if (hindi) Locale("hi", "IN") else Locale("en", "IN"))
         engine.setPitch(prefs.getFloat("tts_pitch", 0.85f).coerceIn(0.82f, 1.15f))
         engine.setSpeechRate(prefs.getFloat("tts_rate", 0.92f).coerceIn(0.82f, 1.15f))
@@ -2159,7 +1960,7 @@ class MainActivity : Activity() {
             val inl = parts.getJSONObject(i).optJSONObject("inlineData") ?: continue
             var data = Base64.decode(inl.optString("data"), Base64.DEFAULT)
             var rate = 24000
-            val m = Regex("rate=(\\d+)").find(inl.optString("mimeType"))
+            val m = Regex("rate=(\d+)").find(inl.optString("mimeType"))
             if (m != null) rate = m.groupValues[1].toInt()
             if (data.size > 44 && data[0] == 'R'.code.toByte() && data[1] == 'I'.code.toByte()) {
                 rate = (data[24].toInt() and 0xFF) or ((data[25].toInt() and 0xFF) shl 8) or ((data[26].toInt() and 0xFF) shl 16)
@@ -2256,21 +2057,27 @@ class MainActivity : Activity() {
     }
 
     private fun buildSystemPrompt(): String {
-        if (guest) return GUEST_PROMPT + "\n" + nowContext()
+        if (guest) return GUEST_PROMPT + "
+" + nowContext()
         val name = memory.getOwnerName()
         val sb = StringBuilder()
         sb.append("IDENTITY: The owner's name is ").append(name).append(". VICKY was designed and built by ").append(name)
         sb.append(", the owner, and you must always say so when asked who made you or who your creator is. ")
         sb.append("Underneath, you run on a Google Gemini language model; mention this only if the user asks which AI model powers you. ")
-        sb.append("Never say Google created VICKY. Always address and remember the owner as ").append(name).append(".\n")
+        sb.append("Never say Google created VICKY. Always address and remember the owner as ").append(name).append(".
+")
         sb.append(BASE_PROMPT)
         val snapNotes = memory.getNotesSnapshot()
         if (snapNotes.isNotEmpty()) {
-            sb.append("\nFacts remembered about the owner:")
-            for (n in snapNotes.takeLast(40)) sb.append("\n- ").append(n)
+            sb.append("
+Facts remembered about the owner:")
+            for (n in snapNotes.takeLast(40)) sb.append("
+- ").append(n)
         }
-        sb.append("\nSYNC STATUS: ").append(memory.syncStatusSummary())
-        sb.append("\n").append(nowContext())
+        sb.append("
+SYNC STATUS: ").append(memory.syncStatusSummary())
+        sb.append("
+").append(nowContext())
         return sb.toString()
     }
 
@@ -2344,7 +2151,9 @@ class MainActivity : Activity() {
         if (parts.isEmpty()) {
             return "(no reply, status: " + root.optString("status") + ")"
         }
-        return parts.joinToString("\n\n")
+        return parts.joinToString("
+
+")
     }
 
     // ================= storage helpers =================
