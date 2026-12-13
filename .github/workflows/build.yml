@@ -1,4 +1,3 @@
-
 name: Build APK
 
 on:
@@ -28,7 +27,7 @@ jobs:
           KS_B64: ${{ secrets.VICKY_KEYSTORE_B64 }}
         run: |
           if [ -z "$KS_B64" ]; then
-            echo "ERROR: GitHub Secret VICKY_KEYSTORE_B64 is missing. Add it in Settings > Secrets and variables > Actions."
+            echo "ERROR: GitHub Secret VICKY_KEYSTORE_B64 is missing."
             exit 1
           fi
           mkdir -p "$HOME/.android"
@@ -46,6 +45,17 @@ jobs:
 
       - name: Build
         run: gradle assembleDebug --no-daemon
+
+      # यहाँ हम APK को ज़बरदस्ती हमारी चाबी से दोबारा साइन कर रहे हैं
+      - name: Sign APK explicitly
+        run: |
+          BUILD_TOOLS=$(ls -d $ANDROID_HOME/build-tools/* | tail -1)
+          # 1. Align the APK
+          $BUILD_TOOLS/zipalign -v -p 4 app/build/outputs/apk/debug/app-debug.apk app-aligned.apk
+          # 2. Sign the APK with our permanent key
+          $BUILD_TOOLS/apksigner sign --ks $HOME/.android/debug.keystore --ks-pass pass:android --key-pass pass:android --out app-signed.apk app-aligned.apk
+          # 3. Replace original with signed
+          mv app-signed.apk app/build/outputs/apk/debug/app-debug.apk
 
       - name: Show APK certificate
         run: |
