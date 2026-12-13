@@ -28,8 +28,6 @@ import android.os.Bundle
 import android.os.SystemClock
 import android.provider.AlarmClock
 import android.provider.CalendarContract
-import android.security.keystore.KeyGenParameterSpec
-import android.security.keystore.KeyProperties
 import android.speech.RecognitionListener
 import android.speech.RecognizerIntent
 import android.speech.SpeechRecognizer
@@ -54,21 +52,13 @@ import com.google.android.gms.auth.api.identity.AuthorizationRequest
 import com.google.android.gms.auth.api.identity.Identity
 import com.google.android.gms.common.api.ApiException
 import com.google.android.gms.common.api.Scope
-import com.google.android.gms.tasks.Tasks
 import org.json.JSONArray
 import org.json.JSONObject
-import java.net.HttpURLConnection
-import java.net.URL
-import java.security.KeyStore
 import java.security.MessageDigest
 import java.text.SimpleDateFormat
 import java.util.Calendar
 import java.util.Date
 import java.util.Locale
-import javax.crypto.Cipher
-import javax.crypto.KeyGenerator
-import javax.crypto.SecretKey
-import javax.crypto.spec.GCMParameterSpec
 import kotlin.math.abs
 import kotlin.math.cos
 import kotlin.math.sin
@@ -534,8 +524,6 @@ class MainActivity : Activity() {
     private val history = ArrayList<Pair<Boolean, String>>()
     private val shown = ArrayList<Pair<Boolean, String>>()
 
-    // ================= lifecycle =================
-
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         prefs = getSharedPreferences("vicky_prefs", MODE_PRIVATE)
@@ -604,8 +592,6 @@ class MainActivity : Activity() {
         if (prefs.getInt("mode", 0) == 2) rebuild()
     }
 
-    // ================= theme =================
-
     private fun systemDark(): Boolean =
         (resources.configuration.uiMode and Configuration.UI_MODE_NIGHT_MASK) == Configuration.UI_MODE_NIGHT_YES
 
@@ -640,8 +626,6 @@ class MainActivity : Activity() {
         prefs.edit().putInt("mode", m).apply()
         rebuild()
     }
-
-    // ================= UI helpers =================
 
     private fun dp(v: Int): Int = (v * resources.displayMetrics.density).toInt()
 
@@ -726,8 +710,6 @@ class MainActivity : Activity() {
         ms < 3600000L -> (ms / 60000L).toString() + " min"
         else -> (ms / 3600000L).toString() + " hr"
     }
-
-    // ================= build UI =================
 
     private fun buildUi(): View {
         val mp = ViewGroup.LayoutParams.MATCH_PARENT
@@ -898,8 +880,6 @@ class MainActivity : Activity() {
         return rootFrame
     }
 
-    // ================= panels =================
-
     private fun showPanel(p: Int) {
         panel = p
         settingsScroll.visibility = if (p == PANEL_SETTINGS) View.VISIBLE else View.GONE
@@ -971,7 +951,6 @@ class MainActivity : Activity() {
         head.addView(closeX)
         add(head, 0)
 
-        // ---- API key
         sec("GEMINI API KEY")
         val keyIn = EditText(this)
         keyIn.hint = "Paste API key"
@@ -1014,7 +993,6 @@ class MainActivity : Activity() {
         keyRow.addView(delB, LinearLayout.LayoutParams(0, wc, 1f).apply { leftMargin = dp(10) })
         add(keyRow, 10)
 
-        // ---- model
         sec("MODEL")
         val curModel = prefs.getString("model", DEFAULT_MODEL) ?: DEFAULT_MODEL
         val ml = if (MODEL_OPTIONS.contains(curModel)) MODEL_OPTIONS else MODEL_OPTIONS + curModel
@@ -1034,7 +1012,6 @@ class MainActivity : Activity() {
             prefs.edit().putBoolean("search", v).apply()
         }, 12)
 
-        // ---- about you
         sec("OWNER NAME")
         val nm = EditText(this)
         styleField(nm, false)
@@ -1052,7 +1029,6 @@ class MainActivity : Activity() {
         add(nt, 6)
         add(label("Say: “याद रखो कि …” / “remember that …”", 10f, Pal.dim, false), 6)
 
-        // ---- appearance + lock
         sec("THEME")
         add(dropdown(listOf("Dark", "Light", "System"), prefs.getInt("mode", 0)) { setMode(it) }, 6)
         sec("AUTO-LOCK AFTER")
@@ -1066,7 +1042,6 @@ class MainActivity : Activity() {
         }, 6)
         add(label("Voice: “lock 5 minute” / “लॉक 10 मिनट कर दो”", 10f, Pal.dim, false), 6)
 
-        // ---- voice
         sec("VOICE INPUT LANGUAGE")
         add(dropdown(listOf("Hindi (hi-IN)", "English (en-IN)"), if (langTag == "hi-IN") 0 else 1) {
             langTag = if (it == 0) "hi-IN" else "en-IN"
@@ -1104,7 +1079,6 @@ class MainActivity : Activity() {
             prefs.edit().putBoolean("speak_typed", v).apply()
         }, 6)
 
-        // ---- youtube key
         sec("YOUTUBE API KEY (optional, for auto-play)")
         val ytIn = EditText(this)
         ytIn.hint = "Paste YouTube Data API key"
@@ -1130,7 +1104,6 @@ class MainActivity : Activity() {
         }
         add(ytSave, 8)
 
-        // ---- drive
         sec("GOOGLE DRIVE MEMORY")
         val connected = drive.isConnected()
         val dl = label(drive.statusLine(), 11f, if (connected) Pal.green else Pal.amber, true)
@@ -1158,7 +1131,6 @@ class MainActivity : Activity() {
         diag.setTextIsSelectable(true)
         add(diag, 8)
 
-        // ---- privacy
         sec("PRIVACY")
         val hb = hudButton("VIEW HISTORY (" + memory.historyCount() + ")", false, Pal.accent)
         hb.setOnClickListener { showPanel(PANEL_HISTORY) }
@@ -1281,8 +1253,6 @@ class MainActivity : Activity() {
         return frame
     }
 
-    // ================= lock / guest =================
-
     private fun refreshLockUi() {
         lockOverlay.visibility = if (unlocked || guest || lockMs < 0L) View.GONE else View.VISIBLE
     }
@@ -1380,8 +1350,6 @@ class MainActivity : Activity() {
         mainLayout.requestFocus()
     }
 
-    // ================= state =================
-
     private fun setState(s: Int) {
         state = s
         arc.state = s
@@ -1450,8 +1418,6 @@ class MainActivity : Activity() {
         if (listOf("congrat", "great", "excellent", "बधाई", "शानदार", "बढ़िया", "बहुत अच्छा").any { t.contains(it) }) return 1
         return 0
     }
-
-    // ================= chat =================
 
     private fun addBubble(text: String, isUser: Boolean): TextView {
         val wrapW = ViewGroup.LayoutParams.WRAP_CONTENT
@@ -1593,21 +1559,7 @@ class MainActivity : Activity() {
         if (!guest) {
             for (a in actions) runAction(a)
         }
-        if (drive.isConnected() && !guest) {
-            val line = drive.statusLine()
-            if (shownText.isNotEmpty() && !shownText.contains("SYNC STATUS:", ignoreCase = true)) {
-                // Only append the real line if the reply claims a sync (opt-in fourth layer).
-                val lc = shownText.lowercase(Locale.ROOT)
-                if (lc.contains("synced") || lc.contains("sync ho") || lc.contains("सिंक हो") ||
-                    lc.contains("uploaded") || lc.contains("अपलोड") ||
-                    lc.contains("backed up") || lc.contains("बैकअप")) {
-                    addMsg(false, line)
-                }
-            }
-        }
     }
-
-    // ================= local commands =================
 
     private fun normalize(s: String): String {
         val sb = StringBuilder()
@@ -1749,8 +1701,6 @@ class MainActivity : Activity() {
         }
         return null
     }
-
-    // ================= phone actions =================
 
     private fun extractActions(reply: String): Pair<String, List<JSONObject>> {
         val acts = ArrayList<JSONObject>()
@@ -1932,8 +1882,6 @@ class MainActivity : Activity() {
         return false
     }
 
-    // ================= voice in =================
-
     private val recListener = object : RecognitionListener {
         override fun onReadyForSpeech(params: Bundle?) {}
         override fun onBeginningOfSpeech() {}
@@ -2025,8 +1973,6 @@ class MainActivity : Activity() {
             }
         }
     }
-
-    // ================= voice out =================
 
     private fun chunkText(text: String, minLen: Int, maxLen: Int): List<String> {
         val out = ArrayList<String>()
@@ -2217,8 +2163,6 @@ class MainActivity : Activity() {
         if (audioTrack === track) audioTrack = null
     }
 
-    // ================= Gemini =================
-
     private fun friendly(e: Exception): String {
         if (e is ApiError) {
             val m = try {
@@ -2328,8 +2272,6 @@ class MainActivity : Activity() {
         return parts.joinToString("\n\n")
     }
 
-    // ================= Drive auth + diagnostics =================
-
     private fun connectDrive() {
         val req = AuthorizationRequest.builder().setRequestedScopes(listOf(Scope("https://www.googleapis.com/auth/drive.file"))).build()
         Identity.getAuthorizationClient(this).authorize(req)
@@ -2383,8 +2325,6 @@ class MainActivity : Activity() {
             "unknown"
         }
     }
-
-    // ================= storage helpers still in Activity =================
 
     private fun loadKey(): String? {
         val s = prefs.getString("k", null) ?: return null
