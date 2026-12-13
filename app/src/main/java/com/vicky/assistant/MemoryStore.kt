@@ -7,379 +7,298 @@ import android.util.Base64
 import org.json.JSONArray
 import org.json.JSONObject
 import java.security.KeyStore
-import java.text.SimpleDateFormat
-import java.util.Date
-import java.util.Locale
+import java.security.MessageDigest
 import javax.crypto.Cipher
 import javax.crypto.KeyGenerator
 import javax.crypto.SecretKey
 import javax.crypto.spec.GCMParameterSpec
 
-data class HistEntry(
-    val id: String,
-    val ts: Long,
-    val q: String,
-    val a: String,
-    val updatedAt: Long = ts,
-    val deleted: Boolean = false
-)
+private const val KEY_ALIAS = "vicky_master_key"
+private const val MEM_MAX_HIST = 300
+private const val MEM_MAX_DELS = 1000
+private const val MEM_MAX_NDELS = 500
 
+data class HistEntry(val ts: Long, val q: String, val a: String)
+
+/**
+ * Thread-safe store for notes, history and tombstones.
+ * Lock is held only while reading/writing in-memory state.
+ * Network / Drive work is outside this class.
+ */
 class MemoryStore(private val prefs: SharedPreferences) {
 
-    companion object {
-        private const val KEY_ALIAS = "vicky_master_aes_key"
-        private const val PREF_NOTES = "mem_notes_v2"
-        private const val PREF_HISTORY = "mem_history_v2"
-        private const val PREF_DELETED_NOTES = "mem_deleted_notes_v2"
-        private const val PREF_DIRTY = "mem_dirty_v2"
-        private const val PREF_LAST_SYNC = "mem_last_sync_v2"
-        private const val MAX_HISTORY = 250
-    }
-
     private val lock = Any()
+
+    private val hist = ArrayList<HistEntry>()
     private val notes = ArrayList<String>()
-    private val deletedNotes = LinkedHashSet<String>()
-    private val history = ArrayList<HistEntry>()
+    private val delTs = HashSet<Long>()
+    private val delNotes = HashSet<String>()
+
+    // Change counter that persists across launches.
+    // isDirty() == changeCount != lastPushedCount.
+    private var changeCount: Long = 0L
+    private var lastPushedCount: Long = 0L
 
     init {
-        loadFromPrefs()
+        changeCount = prefs.getLong("mc", 0L)
+        lastPushedCount = prefs.getLong("mp", 0L)
+        loadAll()
     }
 
-    // ================= Encryption =================
+    // ================= read-only accessors =================
 
-    private fun getOrCreateKey(): SecretKey {
-        val ks = KeyStore.getInstance("AndroidKeyStore")
-        ks.load(null)
-        val existing = ks.getKey(KEY_ALIAS, null) as? SecretKey
-        if (existing != null) return existing
-        val kg = KeyGenerator.getInstance(KeyProperties.KEY_ALGORITHM_AES, "AndroidKeyStore")
-        val spec = KeyGenParameterSpec.Builder(
-            KEY_ALIAS,
-            KeyProperties.PURPOSE_ENCRYPT or KeyProperties.PURPOSE_DECRYPT
-        )
-            .setBlockModes(KeyProperties.BLOCK_MODE_GCM)
-            .setEncryptionPaddings(KeyProperties.ENCRYPTION_PADDING_NONE)
-            .setKeySize(256)
-            .build()
-        kg.init(spec)
-        return kg.generateKey()
-    }
+    fun historySnapshot(): List<HistEntry> = synchronized(lock) { ArrayList(hist) }
+    fun notesSnapshot(): List<String> = synchronized(lock) { ArrayList(notes) }
+    fun historyCount(): Int = synchronized(lock) { hist.size }
+    fun isDirty(): Boolean = synchronized(lock) { changeCount != lastPushedCount }
 
-    fun encrypt(plain: String): String {
-        val cipher = Cipher.getInstance("AES/GCM/NoPadding")
-        cipher.init(Cipher.ENCRYPT_MODE, getOrCreateKey())
-        val iv = cipher.iv
-        val enc = cipher.doFinal(plain.toByteArray(Charsets.UTF_8))
-        return Base64.encodeToString(iv, Base64.NO_WRAP) + ":" +
-            Base64.encodeToString(enc, Base64.NO_WRAP)
-    }
+    fun ownerName(): String = prefs.getString("owner", "Vikram") ?: "Vikram"
 
-    fun decrypt(stored: String): String? {
-        return try {
-            val parts = stored.split(":", limit = 2)
-            if (parts.size != 2) return stored
-            val iv = Base64.decode(parts[0], Base64.NO_WRAP)
-            val enc = Base64.decode(parts[1], Base64.NO_WRAP)
-            val cipher = Cipher.getInstance("AES/GCM/NoPadding")
-            cipher.init(Cipher.DECRYPT_MODE, getOrCreateKey(), GCMParameterSpec(128, iv))
-            String(cipher.doFinal(enc), Charsets.UTF_8)
-        } catch (_: Exception) {
-            null
-        }
-    }
+    // ================= mutations =================
 
-    // ================= Owner & Sync Meta =================
-
-    fun getOwnerName(): String {
-        val n = prefs.getString("owner", "Vicky")?.trim()
-        return if (n.isNullOrEmpty()) "Vicky" else n
-    }
-
-    fun isDirty(): Boolean = prefs.getBoolean(PREF_DIRTY, false)
-
-    fun markDirty() {
-        prefs.edit().putBoolean(PREF_DIRTY, true).apply()
-    }
-
-    fun markSynced(ts: Long = System.currentTimeMillis()) {
-        prefs.edit()
-            .putBoolean(PREF_DIRTY, false)
-            .putLong(PREF_LAST_SYNC, ts)
-            .apply()
-    }
-
-    fun syncStatusSummary(): String {
-        val last = prefs.getLong(PREF_LAST_SYNC, 0L)
-        val dirty = isDirty()
-        if (last == 0L) {
-            return if (dirty) "Pending initial Drive sync" else "Not synced yet"
-        }
-        val fmt = SimpleDateFormat("dd MMM, hh:mm a", Locale.getDefault()).format(Date(last))
-        return if (dirty) "Unsynced changes (last synced $fmt)" else "Synced at $fmt"
-    }
-
-    // ================= Notes =================
-
-    fun getNotesSnapshot(): List<String> = synchronized(lock) {
-        ArrayList(notes)
-    }
-
-    fun addNote(raw: String) {
-        val clean = raw.trim()
-        if (clean.isEmpty()) return
+    fun addNote(text: String) {
+        val s = text.trim()
+        if (s.isEmpty()) return
         synchronized(lock) {
-            deletedNotes.remove(clean)
-            if (!notes.contains(clean)) {
-                notes.add(clean)
-            }
-            saveNotesLocked()
+            val h = noteHash(s)
+            delNotes.remove(h)
+            if (!notes.contains(s)) notes.add(s)
+            persistLocked(bump = true)
         }
-        markDirty()
     }
 
-    fun replaceNotesFromEditor(multiLineText: String) {
-        val updated = multiLineText.lines()
-            .map { it.trim() }
-            .filter { it.isNotEmpty() }
-            .distinct()
+    fun deleteHistory(ts: Long) {
         synchronized(lock) {
-            for (old in notes) {
-                if (!updated.contains(old)) {
-                    deletedNotes.add(old)
-                }
-            }
-            for (item in updated) {
-                deletedNotes.remove(item)
-            }
-            notes.clear()
-            notes.addAll(updated)
-            saveNotesLocked()
-        }
-        markDirty()
-    }
-
-    // ================= History =================
-
-    fun historyCount(): Int = synchronized(lock) {
-        history.count { !it.deleted }
-    }
-
-    fun getHistorySnapshot(): List<HistEntry> = synchronized(lock) {
-        history.filter { !it.deleted }.sortedBy { it.ts }
-    }
-
-    fun addHistoryEntry(q: String, a: String) {
-        val now = System.currentTimeMillis()
-        val id = now.toString() + "_" + (q.hashCode() and 0xFFFF)
-        synchronized(lock) {
-            history.add(HistEntry(id = id, ts = now, q = q, a = a, updatedAt = now, deleted = false))
-            trimHistoryLocked()
-            saveHistoryLocked()
-        }
-        markDirty()
-    }
-
-    fun deleteHistoryEntry(entry: HistEntry) {
-        val now = System.currentTimeMillis()
-        synchronized(lock) {
-            val idx = history.indexOfFirst { it.id == entry.id || (it.ts == entry.ts && it.q == entry.q) }
-            if (idx >= 0) {
-                val old = history[idx]
-                history[idx] = old.copy(deleted = true, updatedAt = now)
-                saveHistoryLocked()
+            if (delTs.add(ts)) {
+                hist.removeAll { it.ts == ts }
+                persistLocked(bump = true)
             }
         }
-        markDirty()
     }
 
     fun deleteAllHistory() {
-        val now = System.currentTimeMillis()
         synchronized(lock) {
-            for (i in history.indices) {
-                if (!history[i].deleted) {
-                    history[i] = history[i].copy(deleted = true, updatedAt = now)
+            if (hist.isEmpty()) return
+            for (e in hist) delTs.add(e.ts)
+            hist.clear()
+            persistLocked(bump = true)
+        }
+    }
+
+    fun setNotes(list: List<String>) {
+        synchronized(lock) {
+            val newList = ArrayList<String>()
+            for (s in list) {
+                val t = s.trim()
+                if (t.isNotEmpty() && !newList.contains(t)) newList.add(t)
+            }
+            for (old in notes) if (!newList.contains(old)) delNotes.add(noteHash(old))
+            for (s in newList) delNotes.remove(noteHash(s))
+            notes.clear()
+            notes.addAll(newList)
+            persistLocked(bump = true)
+        }
+    }
+
+    fun addHistory(ts: Long, q: String, a: String) {
+        synchronized(lock) {
+            hist.add(HistEntry(ts, q, a))
+            while (hist.size > MEM_MAX_HIST) hist.removeAt(0)
+            persistLocked(bump = true)
+        }
+    }
+
+    // ================= sync integration =================
+
+    /**
+     * Freezes the current state as JSON while holding the lock, and returns
+     * the changeCount at the moment the snapshot was taken. The caller passes
+     * that count back into [onPushSuccess] when the upload finishes.
+     */
+    fun snapshotForPush(): Pair<String, Long> = synchronized(lock) {
+        Pair(toJsonLocked(), changeCount)
+    }
+
+    /**
+     * If no new changes arrived during the upload (changeCount is unchanged),
+     * mark the store clean. If new changes arrived, stay dirty so the next
+     * sync uploads them.
+     */
+    fun onPushSuccess(countAtSnapshot: Long) {
+        synchronized(lock) {
+            if (changeCount == countAtSnapshot) {
+                lastPushedCount = countAtSnapshot
+                prefs.edit().putLong("mp", lastPushedCount).apply()
+            }
+        }
+    }
+
+    /**
+     * Merges remote JSON into local state. Returns true if local changed
+     * (which also bumps changeCount, so the next push will upload the merged result).
+     */
+    fun merge(remoteJson: String): Boolean = synchronized(lock) {
+        var changed = false
+        try {
+            val o = JSONObject(remoteJson)
+
+            val rd = o.optJSONArray("dels")
+            if (rd != null) for (i in 0 until rd.length()) {
+                val v = rd.optLong(i)
+                if (v != 0L && delTs.add(v)) changed = true
+            }
+            val rn = o.optJSONArray("ndels")
+            if (rn != null) for (i in 0 until rn.length()) {
+                val v = rn.optString(i)
+                if (v.isNotBlank() && delNotes.add(v)) changed = true
+            }
+            if (hist.removeAll { delTs.contains(it.ts) }) changed = true
+            if (notes.removeAll { delNotes.contains(noteHash(it)) }) changed = true
+
+            val n = o.optJSONArray("notes")
+            if (n != null) for (i in 0 until n.length()) {
+                val s = n.optString(i).trim()
+                if (s.isNotEmpty() && !notes.contains(s) && !delNotes.contains(noteHash(s))) {
+                    notes.add(s); changed = true
                 }
             }
-            saveHistoryLocked()
-        }
-        markDirty()
-    }
 
-    // ================= Drive JSON Serialization & Merge =================
-
-    fun exportToJson(): String = synchronized(lock) {
-        val root = JSONObject()
-        root.put("version", 2)
-        root.put("owner", getOwnerName())
-        root.put("exportedAt", System.currentTimeMillis())
-
-        val notesArr = JSONArray()
-        for (n in notes) notesArr.put(n)
-        root.put("notes", notesArr)
-
-        val delNotesArr = JSONArray()
-        for (dn in deletedNotes) delNotesArr.put(dn)
-        root.put("deletedNotes", delNotesArr)
-
-        val histArr = JSONArray()
-        for (h in history) {
-            val obj = JSONObject()
-            obj.put("id", h.id)
-            obj.put("ts", h.ts)
-            obj.put("q", h.q)
-            obj.put("a", h.a)
-            obj.put("updatedAt", h.updatedAt)
-            obj.put("deleted", h.deleted)
-            histArr.put(obj)
-        }
-        root.put("history", histArr)
-        root.toString()
-    }
-
-    fun mergeFromJson(rawJson: String): Boolean {
-        return try {
-            val root = JSONObject(rawJson)
-            var changed = false
-            synchronized(lock) {
-                val remoteDeleted = root.optJSONArray("deletedNotes")
-                if (remoteDeleted != null) {
-                    for (i in 0 until remoteDeleted.length()) {
-                        val dn = remoteDeleted.optString(i).trim()
-                        if (dn.isNotEmpty() && deletedNotes.add(dn)) {
-                            if (notes.remove(dn)) changed = true
-                        }
+            val r = o.optJSONArray("recent")
+            if (r != null) {
+                val have = HashSet<Long>()
+                for (e in hist) have.add(e.ts)
+                for (i in 0 until r.length()) {
+                    val x = r.optJSONObject(i) ?: continue
+                    val ts = x.optLong("t")
+                    if (ts != 0L && !have.contains(ts) && !delTs.contains(ts)) {
+                        hist.add(HistEntry(ts, x.optString("q"), x.optString("a")))
+                        have.add(ts); changed = true
                     }
                 }
-                val remoteNotes = root.optJSONArray("notes")
-                if (remoteNotes != null) {
-                    for (i in 0 until remoteNotes.length()) {
-                        val rn = remoteNotes.optString(i).trim()
-                        if (rn.isNotEmpty() && !deletedNotes.contains(rn) && !notes.contains(rn)) {
-                            notes.add(rn)
-                            changed = true
-                        }
-                    }
-                }
-
-                val remoteHist = root.optJSONArray("history")
-                if (remoteHist != null) {
-                    val byId = LinkedHashMap<String, HistEntry>()
-                    for (local in history) byId[local.id] = local
-
-                    for (i in 0 until remoteHist.length()) {
-                        val o = remoteHist.optJSONObject(i) ?: continue
-                        val ts = o.optLong("ts", 0L)
-                        val q = o.optString("q", "")
-                        val a = o.optString("a", "")
-                        val id = o.optString("id", ts.toString() + "_" + (q.hashCode() and 0xFFFF))
-                        val updatedAt = o.optLong("updatedAt", ts)
-                        val deleted = o.optBoolean("deleted", false)
-                        val remoteEntry = HistEntry(id, ts, q, a, updatedAt, deleted)
-
-                        val existing = byId[id]
-                        if (existing == null) {
-                            byId[id] = remoteEntry
-                            changed = true
-                        } else if (remoteEntry.updatedAt > existing.updatedAt) {
-                            byId[id] = remoteEntry
-                            changed = true
-                        }
-                    }
-
-                    history.clear()
-                    history.addAll(byId.values.sortedBy { it.ts })
-                    trimHistoryLocked()
-                }
-
-                saveNotesLocked()
-                saveHistoryLocked()
+                hist.sortBy { it.ts }
+                while (hist.size > MEM_MAX_HIST) hist.removeAt(0)
             }
-            changed
-        } catch (_: Exception) {
-            false
+
+            val ow = o.optString("owner")
+            if (ow.isNotBlank() && !prefs.contains("owner")) {
+                prefs.edit().putString("owner", ow).apply()
+            }
+
+            if (changed) persistLocked(bump = true)
+        } catch (e: Exception) {
+            // Malformed remote — treat as no change.
         }
+        changed
     }
 
-    // ================= Persistence =================
+    // ================= internals (lock already held) =================
 
-    private fun loadFromPrefs() = synchronized(lock) {
+    private fun persistLocked(bump: Boolean) {
+        val e = prefs.edit()
+        if (bump) {
+            changeCount++
+            e.putLong("mc", changeCount)
+        }
+        // history
+        val harr = JSONArray()
+        for (h in hist) harr.put(JSONObject().put("t", h.ts).put("q", h.q).put("a", h.a))
+        try { e.putString("hist", encrypt(harr.toString())) } catch (ex: Exception) { }
+        // notes
+        val narr = JSONArray()
+        for (x in notes) narr.put(x)
+        try { e.putString("notes", encrypt(narr.toString())) } catch (ex: Exception) { }
+        // tombstones (trim)
+        val d = delTs.sorted().takeLast(MEM_MAX_DELS)
+        delTs.clear(); delTs.addAll(d)
+        e.putString("dels", d.joinToString(","))
+        e.putString("ndels", delNotes.take(MEM_MAX_NDELS).joinToString(","))
+        e.apply()
+    }
+
+    private fun toJsonLocked(): String {
+        val o = JSONObject()
+        o.put("v", 2)
+        o.put("owner", ownerName())
+        o.put("saved", System.currentTimeMillis())
+        val na = JSONArray(); for (x in notes) na.put(x); o.put("notes", na)
+        val ra = JSONArray()
+        for (h in hist.takeLast(200)) ra.put(JSONObject().put("t", h.ts).put("q", h.q).put("a", h.a))
+        o.put("recent", ra)
+        val da = JSONArray(); for (v in delTs.sorted().takeLast(MEM_MAX_DELS)) da.put(v); o.put("dels", da)
+        val nd = JSONArray(); for (h in delNotes.take(MEM_MAX_NDELS)) nd.put(h); o.put("ndels", nd)
+        return o.toString()
+    }
+
+    private fun loadAll() {
+        hist.clear()
+        prefs.getString("hist", null)?.let { s ->
+            decrypt(s)?.let { plain ->
+                try {
+                    val arr = JSONArray(plain)
+                    for (i in 0 until arr.length()) {
+                        val o = arr.getJSONObject(i)
+                        hist.add(HistEntry(o.optLong("t"), o.optString("q"), o.optString("a")))
+                    }
+                } catch (e: Exception) { }
+            }
+        }
         notes.clear()
-        val rawN = prefs.getString(PREF_NOTES, null)
-        if (!rawN.isNullOrEmpty()) {
-            try {
-                val arr = JSONArray(rawN)
-                for (i in 0 until arr.length()) {
-                    val s = arr.optString(i).trim()
-                    if (s.isNotEmpty()) notes.add(s)
-                }
-            } catch (_: Exception) {
+        prefs.getString("notes", null)?.let { s ->
+            decrypt(s)?.let { plain ->
+                try {
+                    val arr = JSONArray(plain)
+                    for (i in 0 until arr.length()) notes.add(arr.optString(i))
+                } catch (e: Exception) { }
             }
         }
+        delTs.clear(); delNotes.clear()
+        for (p in (prefs.getString("dels", "") ?: "").split(",")) p.trim().toLongOrNull()?.let { delTs.add(it) }
+        for (p in (prefs.getString("ndels", "") ?: "").split(",")) if (p.isNotBlank()) delNotes.add(p.trim())
+    }
 
-        deletedNotes.clear()
-        val rawDn = prefs.getString(PREF_DELETED_NOTES, null)
-        if (!rawDn.isNullOrEmpty()) {
-            try {
-                val arr = JSONArray(rawDn)
-                for (i in 0 until arr.length()) {
-                    val s = arr.optString(i).trim()
-                    if (s.isNotEmpty()) deletedNotes.add(s)
+    private fun noteHash(s: String): String {
+        val d = MessageDigest.getInstance("SHA-1").digest(s.trim().toByteArray(Charsets.UTF_8))
+        return d.joinToString("") { String.format("%02x", it) }.take(16)
+    }
+
+    companion object {
+        @Volatile private var cachedKey: SecretKey? = null
+
+        fun encrypt(plain: String): String {
+            val c = Cipher.getInstance("AES/GCM/NoPadding")
+            c.init(Cipher.ENCRYPT_MODE, secretKey())
+            val enc = c.iv + c.doFinal(plain.toByteArray(Charsets.UTF_8))
+            return Base64.encodeToString(enc, Base64.NO_WRAP)
+        }
+
+        fun decrypt(s: String): String? = try {
+            val b = Base64.decode(s, Base64.NO_WRAP)
+            val c = Cipher.getInstance("AES/GCM/NoPadding")
+            c.init(Cipher.DECRYPT_MODE, secretKey(), GCMParameterSpec(128, b.copyOfRange(0, 12)))
+            String(c.doFinal(b, 12, b.size - 12), Charsets.UTF_8)
+        } catch (e: Exception) { null }
+
+        private fun secretKey(): SecretKey {
+            cachedKey?.let { return it }
+            synchronized(this) {
+                cachedKey?.let { return it }
+                val ks = KeyStore.getInstance("AndroidKeyStore")
+                ks.load(null)
+                val existing = ks.getKey(KEY_ALIAS, null)
+                val k = if (existing is SecretKey) existing else {
+                    val gen = KeyGenerator.getInstance(KeyProperties.KEY_ALGORITHM_AES, "AndroidKeyStore")
+                    gen.init(
+                        KeyGenParameterSpec.Builder(KEY_ALIAS, KeyProperties.PURPOSE_ENCRYPT or KeyProperties.PURPOSE_DECRYPT)
+                            .setBlockModes(KeyProperties.BLOCK_MODE_GCM)
+                            .setEncryptionPaddings(KeyProperties.ENCRYPTION_PADDING_NONE)
+                            .setKeySize(256)
+                            .build()
+                    )
+                    gen.generateKey()
                 }
-            } catch (_: Exception) {
+                cachedKey = k
+                return k
             }
         }
-
-        history.clear()
-        val rawH = prefs.getString(PREF_HISTORY, null)
-        if (!rawH.isNullOrEmpty()) {
-            try {
-                val arr = JSONArray(rawH)
-                for (i in 0 until arr.length()) {
-                    val o = arr.optJSONObject(i) ?: continue
-                    val ts = o.optLong("ts", 0L)
-                    val q = o.optString("q", "")
-                    val a = o.optString("a", "")
-                    val id = o.optString("id", ts.toString() + "_" + (q.hashCode() and 0xFFFF))
-                    val updatedAt = o.optLong("updatedAt", ts)
-                    val deleted = o.optBoolean("deleted", false)
-                    history.add(HistEntry(id, ts, q, a, updatedAt, deleted))
-                }
-            } catch (_: Exception) {
-            }
-        }
-    }
-
-    private fun saveNotesLocked() {
-        val nArr = JSONArray()
-        for (n in notes) nArr.put(n)
-        val dArr = JSONArray()
-        for (d in deletedNotes) dArr.put(d)
-        prefs.edit()
-            .putString(PREF_NOTES, nArr.toString())
-            .putString(PREF_DELETED_NOTES, dArr.toString())
-            .apply()
-    }
-
-    private fun trimHistoryLocked() {
-        if (history.size > MAX_HISTORY) {
-            val sorted = history.sortedBy { it.ts }
-            history.clear()
-            history.addAll(sorted.takeLast(MAX_HISTORY))
-        }
-    }
-
-    private fun saveHistoryLocked() {
-        val arr = JSONArray()
-        for (h in history) {
-            val o = JSONObject()
-            o.put("id", h.id)
-            o.put("ts", h.ts)
-            o.put("q", h.q)
-            o.put("a", h.a)
-            o.put("updatedAt", h.updatedAt)
-            o.put("deleted", h.deleted)
-            arr.put(o)
-        }
-        prefs.edit().putString(PREF_HISTORY, arr.toString()).apply()
     }
 }
