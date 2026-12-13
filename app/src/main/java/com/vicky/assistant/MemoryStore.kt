@@ -20,11 +20,6 @@ private const val MEM_MAX_NDELS = 500
 
 data class HistEntry(val ts: Long, val q: String, val a: String)
 
-/**
- * Thread-safe store for notes, history and tombstones.
- * Lock is held only while reading/writing in-memory state.
- * Network / Drive work is outside this class.
- */
 class MemoryStore(private val prefs: SharedPreferences) {
 
     private val lock = Any()
@@ -34,8 +29,6 @@ class MemoryStore(private val prefs: SharedPreferences) {
     private val delTs = HashSet<Long>()
     private val delNotes = HashSet<String>()
 
-    // Change counter that persists across launches.
-    // isDirty() == changeCount != lastPushedCount.
     private var changeCount: Long = 0L
     private var lastPushedCount: Long = 0L
 
@@ -45,16 +38,12 @@ class MemoryStore(private val prefs: SharedPreferences) {
         loadAll()
     }
 
-    // ================= read-only accessors =================
-
     fun historySnapshot(): List<HistEntry> = synchronized(lock) { ArrayList(hist) }
     fun notesSnapshot(): List<String> = synchronized(lock) { ArrayList(notes) }
     fun historyCount(): Int = synchronized(lock) { hist.size }
     fun isDirty(): Boolean = synchronized(lock) { changeCount != lastPushedCount }
 
     fun ownerName(): String = prefs.getString("owner", "Vikram") ?: "Vikram"
-
-    // ================= mutations =================
 
     fun addNote(text: String) {
         val s = text.trim()
@@ -108,22 +97,10 @@ class MemoryStore(private val prefs: SharedPreferences) {
         }
     }
 
-    // ================= sync integration =================
-
-    /**
-     * Freezes the current state as JSON while holding the lock, and returns
-     * the changeCount at the moment the snapshot was taken. The caller passes
-     * that count back into [onPushSuccess] when the upload finishes.
-     */
     fun snapshotForPush(): Pair<String, Long> = synchronized(lock) {
         Pair(toJsonLocked(), changeCount)
     }
 
-    /**
-     * If no new changes arrived during the upload (changeCount is unchanged),
-     * mark the store clean. If new changes arrived, stay dirty so the next
-     * sync uploads them.
-     */
     fun onPushSuccess(countAtSnapshot: Long) {
         synchronized(lock) {
             if (changeCount == countAtSnapshot) {
@@ -133,10 +110,6 @@ class MemoryStore(private val prefs: SharedPreferences) {
         }
     }
 
-    /**
-     * Merges remote JSON into local state. Returns true if local changed
-     * (which also bumps changeCount, so the next push will upload the merged result).
-     */
     fun merge(remoteJson: String): Boolean = synchronized(lock) {
         var changed = false
         try {
@@ -186,12 +159,9 @@ class MemoryStore(private val prefs: SharedPreferences) {
 
             if (changed) persistLocked(bump = true)
         } catch (e: Exception) {
-            // Malformed remote — treat as no change.
         }
         changed
     }
-
-    // ================= internals (lock already held) =================
 
     private fun persistLocked(bump: Boolean) {
         val e = prefs.edit()
@@ -199,15 +169,12 @@ class MemoryStore(private val prefs: SharedPreferences) {
             changeCount++
             e.putLong("mc", changeCount)
         }
-        // history
         val harr = JSONArray()
         for (h in hist) harr.put(JSONObject().put("t", h.ts).put("q", h.q).put("a", h.a))
         try { e.putString("hist", encrypt(harr.toString())) } catch (ex: Exception) { }
-        // notes
         val narr = JSONArray()
         for (x in notes) narr.put(x)
         try { e.putString("notes", encrypt(narr.toString())) } catch (ex: Exception) { }
-        // tombstones (trim)
         val d = delTs.sorted().takeLast(MEM_MAX_DELS)
         delTs.clear(); delTs.addAll(d)
         e.putString("dels", d.joinToString(","))
@@ -262,7 +229,28 @@ class MemoryStore(private val prefs: SharedPreferences) {
     }
 
     companion object {
-        @Volatile private var cachedKey: SecretKey? = null
+        private var cachedKey: SecretKey? = null
+
+        @Synchronized
+        private fun secretKey(): SecretKey {
+            cachedKey?.let { return it }
+            val ks = KeyStore.getInstance("AndroidKeyStore")
+            ks.load(null)
+            val existing = ks.getKey(KEY_ALIAS, null)
+            val k = if (existing is SecretKey) existing else {
+                val gen = KeyGenerator.getInstance(KeyProperties.KEY_ALGORITHM_AES, "AndroidKeyStore")
+                gen.init(
+                    KeyGenParameterSpec.Builder(KEY_ALIAS, KeyProperties.PURPOSE_ENCRYPT or KeyProperties.PURPOSE_DECRYPT)
+                        .setBlockModes(KeyProperties.BLOCK_MODE_GCM)
+                        .setEncryptionPaddings(KeyProperties.ENCRYPTION_PADDING_NONE)
+                        .setKeySize(256)
+                        .build()
+                )
+                gen.generateKey()
+            }
+            cachedKey = k
+            return k
+        }
 
         fun encrypt(plain: String): String {
             val c = Cipher.getInstance("AES/GCM/NoPadding")
@@ -277,28 +265,5 @@ class MemoryStore(private val prefs: SharedPreferences) {
             c.init(Cipher.DECRYPT_MODE, secretKey(), GCMParameterSpec(128, b.copyOfRange(0, 12)))
             String(c.doFinal(b, 12, b.size - 12), Charsets.UTF_8)
         } catch (e: Exception) { null }
-
-        private fun secretKey(): SecretKey {
-            cachedKey?.let { return it }
-            synchronized(this) {
-                cachedKey?.let { return it }
-                val ks = KeyStore.getInstance("AndroidKeyStore")
-                ks.load(null)
-                val existing = ks.getKey(KEY_ALIAS, null)
-                val k = if (existing is SecretKey) existing else {
-                    val gen = KeyGenerator.getInstance(KeyProperties.KEY_ALGORITHM_AES, "AndroidKeyStore")
-                    gen.init(
-                        KeyGenParameterSpec.Builder(KEY_ALIAS, KeyProperties.PURPOSE_ENCRYPT or KeyProperties.PURPOSE_DECRYPT)
-                            .setBlockModes(KeyProperties.BLOCK_MODE_GCM)
-                            .setEncryptionPaddings(KeyProperties.ENCRYPTION_PADDING_NONE)
-                            .setKeySize(256)
-                            .build()
-                    )
-                    gen.generateKey()
-                }
-                cachedKey = k
-                return k
-            }
-        }
     }
 }
