@@ -42,14 +42,11 @@ internal fun httpRequest(method: String, url: String, headers: Map<String, Strin
     return text
 }
 
-/**
- * One sync at a time, all Drive I/O on a worker thread.
- * The memory lock is never held during network work; [MemoryStore] handles its own short lock.
- */
 class DriveSync(
     private val ctx: Activity,
     private val memory: MemoryStore,
-    private val onChatMessage: (String) -> Unit
+    private val onChatMessage: (String) -> Unit,
+    private val onSyncMerged: () -> Unit // <-- नया कॉलबैक जोड़ा गया
 ) {
     private val prefs: SharedPreferences = ctx.getSharedPreferences("vicky_prefs", Context.MODE_PRIVATE)
     private val handler = Handler(Looper.getMainLooper())
@@ -66,8 +63,6 @@ class DriveSync(
 
     private val debounceRunnable = Runnable { requestSync() }
 
-    // ================= public API =================
-
     fun isConnected(): Boolean = prefs.getBoolean("drive_on", false)
 
     fun statusLine(): String {
@@ -80,13 +75,11 @@ class DriveSync(
         return "SYNC STATUS: Drive connected, last success $w, $dirty."
     }
 
-    /** Debounced request used after every reply / note change. */
     fun scheduleSync(delayMs: Long = 3000) {
         handler.removeCallbacks(debounceRunnable)
         handler.postDelayed(debounceRunnable, delayMs)
     }
 
-    /** Immediate request. */
     fun requestSync(force: Boolean = false, manual: Boolean = false) {
         if (!isConnected()) {
             if (manual) onChatMessage("Drive नहीं जुड़ा। Settings में CONNECT GOOGLE DRIVE दबाएँ।")
@@ -102,14 +95,15 @@ class DriveSync(
                 worker = Thread {
                     var forceThis = force
                     var manualThis = manual
-                    while (true) {
+                    var stop = false
+                    while (!stop) {
                         try {
                             doSync(forceThis, manualThis)
                         } catch (e: Exception) {
                             lastError = friendlyError(e)
                             if (manualThis) onChatMessage("⚠ Sync failed: ${lastError.take(80)}")
                         }
-                        val stop = synchronized(syncLock) {
+                        stop = synchronized(syncLock) {
                             if (!pending) {
                                 worker = null
                                 true
@@ -122,7 +116,6 @@ class DriveSync(
                                 false
                             }
                         }
-                        if (stop) return@Thread
                     }
                 }.apply { isDaemon = true }
                 true
@@ -132,8 +125,6 @@ class DriveSync(
             synchronized(syncLock) { worker?.start() }
         }
     }
-
-    // ================= worker body =================
 
     private fun doSync(force: Boolean, manual: Boolean) {
         syncInFlight = true
@@ -161,7 +152,6 @@ class DriveSync(
                 return
             }
 
-            // 1) PULL
             var remote = ""
             try {
                 remote = httpRequest(
@@ -175,11 +165,12 @@ class DriveSync(
                 return
             }
 
-            // 2) MERGE (short memory lock only inside merge)
             var mergedChanged = false
             if (remote.isNotBlank()) mergedChanged = memory.merge(remote)
+            
+            // सिंक के बाद मेमोरी अपडेट करने के लिए
+            if (mergedChanged) onSyncMerged()
 
-            // 3) PUSH
             val shouldPush = force || mergedChanged || memory.isDirty() || remote.isBlank()
             if (shouldPush) {
                 val (json, countAtSnapshot) = memory.snapshotForPush()
@@ -198,7 +189,6 @@ class DriveSync(
                 }
             }
 
-            // 4) Deduplicate only AFTER merge + push succeeded.
             if (extras.isNotEmpty()) trashExtras(auth, extras)
 
             lastSuccessAt = System.currentTimeMillis()
@@ -211,8 +201,6 @@ class DriveSync(
             syncInFlight = false
         }
     }
-
-    // ================= auth =================
 
     private fun driveToken(): String? {
         val req = AuthorizationRequest.builder().setRequestedScopes(listOf(Scope(DRIVE_SCOPE))).build()
@@ -227,22 +215,13 @@ class DriveSync(
         else -> (e.message ?: e.toString()).take(80)
     }
 
-    // ================= file resolution =================
-
-    /**
-     * Returns (canonical fileId, extra fileIds to trash after a successful push).
-     * On a fresh install, searches twice (index lag) before creating a new file.
-     */
     private fun resolveRemote(auth: Map<String, String>): Pair<String, List<String>> {
         val saved = prefs.getString("drive_file_id", null)
         var found = searchRemote(auth)
-
-        // Saved id may not be back from the index yet on a fresh install.
         if (saved == null && found.isEmpty()) {
             Thread.sleep(1500)
             found = searchRemote(auth)
         }
-
         if (saved != null && found.contains(saved)) {
             return Pair(saved, found.filter { it != saved })
         }
@@ -256,11 +235,6 @@ class DriveSync(
         return Pair(created, emptyList())
     }
 
-    /**
-     * Searches by appProperties (survives renames). Also picks up legacy
-     * files that only have the name `vicky_memory.json`, and adds the
-     * appProperties marker to them so future syncs find them by property.
-     */
     private fun searchRemote(auth: Map<String, String>): List<String> {
         val ids = LinkedHashSet<String>()
         try {
@@ -276,7 +250,6 @@ class DriveSync(
             if (arr != null) for (i in 0 until arr.length()) {
                 val id = arr.getJSONObject(i).optString("id")
                 if (id.isBlank() || ids.contains(id)) continue
-                // migrate legacy file: stamp appProperties
                 try {
                     httpRequest(
                         "PATCH", "https://www.googleapis.com/drive/v3/files/$id",
