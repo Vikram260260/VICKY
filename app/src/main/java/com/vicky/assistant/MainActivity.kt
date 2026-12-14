@@ -528,7 +528,18 @@ class MainActivity : Activity() {
         super.onCreate(savedInstanceState)
         prefs = getSharedPreferences("vicky_prefs", MODE_PRIVATE)
         memory = MemoryStore(prefs)
-        drive = DriveSync(this, memory) { text -> runOnUiThread { addMsg(false, text) } }
+        
+        // यहाँ onSyncMerged कॉलबैक जोड़ा गया है
+        drive = DriveSync(this, memory, { text -> 
+            runOnUiThread { addMsg(false, text) } 
+        }, {
+            runOnUiThread {
+                restoreContext()
+                if (panel == PANEL_HISTORY) populateHistory()
+                if (panel == PANEL_SETTINGS) populateSettings()
+            }
+        })
+        
         langTag = prefs.getString("lang", "hi-IN") ?: "hi-IN"
         lockMs = prefs.getLong("lock_ms", 60000L)
         guest = prefs.getBoolean("guest", false)
@@ -1479,7 +1490,8 @@ class MainActivity : Activity() {
     private fun restoreContext() {
         history.clear()
         val list = memory.historySnapshot()
-        val from = maxOf(0, list.size - 6)
+        // यहाँ हमने लिमिट बढ़ाकर 30 कर दी है (30 * 2 = 60 मैसेज)
+        val from = maxOf(0, list.size - 30)
         for (i in from until list.size) {
             history.add(Pair(true, list[i].q))
             history.add(Pair(false, list[i].a))
@@ -2216,7 +2228,8 @@ class MainActivity : Activity() {
     }
 
     private fun callApi(apiKey: String, model: String, search: Boolean): String {
-        var h: List<Pair<Boolean, String>> = history.takeLast(20)
+        // यहाँ हमने लिमिट 20 से बढ़ाकर 50 कर दी है
+        var h: List<Pair<Boolean, String>> = history.takeLast(50)
         if (h.isNotEmpty() && !h[0].first) h = h.drop(1)
 
         val reqSteps = JSONArray()
