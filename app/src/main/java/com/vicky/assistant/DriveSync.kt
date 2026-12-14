@@ -46,7 +46,7 @@ class DriveSync(
     private val ctx: Activity,
     private val memory: MemoryStore,
     private val onChatMessage: (String) -> Unit,
-    private val onSyncMerged: () -> Unit // <-- नया कॉलबैक जोड़ा गया
+    private val onSyncMerged: () -> Unit // <-- यह नया पैरामीटर है
 ) {
     private val prefs: SharedPreferences = ctx.getSharedPreferences("vicky_prefs", Context.MODE_PRIVATE)
     private val handler = Handler(Looper.getMainLooper())
