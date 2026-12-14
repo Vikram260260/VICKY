@@ -30,6 +30,7 @@ import android.speech.tts.TextToSpeech
 import android.speech.tts.UtteranceProgressListener
 import android.view.Gravity
 import android.view.MotionEvent
+import android.view.View
 import android.view.WindowManager
 import android.widget.Toast
 import org.json.JSONArray
@@ -521,9 +522,7 @@ class BubbleService : Service() {
                 wakeRunning = false
                 val list = r?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION)
                 val raw = if (!list.isNullOrEmpty()) list[0] else ""
-                if (handleWakeText(raw)) {
-                    // handled; wait for next cycle
-                }
+                handleWakeText(raw)
                 scheduleWake(700)
             }
             override fun onPartialResults(p: Bundle?) {
