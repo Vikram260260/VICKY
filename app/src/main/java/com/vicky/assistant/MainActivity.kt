@@ -70,6 +70,8 @@ private const val REQ_SETTINGS = 102
 private const val REQ_MIC = 103
 private const val REQ_HOST = 104
 private const val REQ_DRIVE = 105
+private const val REQ_HISTORY = 106
+private const val REQ_NOTES = 107
 private const val ST_IDLE = 0
 private const val ST_LISTEN = 1
 private const val ST_THINK = 2
@@ -1029,11 +1031,11 @@ class MainActivity : Activity() {
         nm.setText(memory.ownerName())
         nameField = nm
         add(nm, 6)
-        sec("MEMORY NOTES (one per line)")
-        val nt = EditText(this)
-        styleField(nt, false)
-        nt.inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_FLAG_MULTI_LINE
-        nt.minLines = 3
+        sec("MEMORY NOTES (Hidden)")
+val nt = EditText(this)
+styleField(nt, true)
+nt.inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_PASSWORD or InputType.TYPE_TEXT_FLAG_MULTI_LINE
+nt.minLines = 3
         nt.gravity = Gravity.TOP
         nt.setText(memory.notesSnapshot().joinToString("\n"))
         notesField = nt
@@ -1144,7 +1146,7 @@ class MainActivity : Activity() {
 
         sec("PRIVACY")
         val hb = hudButton("VIEW HISTORY (" + memory.historyCount() + ")", false, Pal.accent)
-        hb.setOnClickListener { showPanel(PANEL_HISTORY) }
+        hb.setOnClickListener { authenticate(REQ_HISTORY) }
         add(hb, 6)
         val gb = hudButton("ENTER GUEST MODE", false, Pal.gold)
         gb.setOnClickListener { enterGuest() }
@@ -1291,7 +1293,7 @@ class MainActivity : Activity() {
 
     override fun onActivityResult(requestCode: Int, resultCode: Int, data: Intent?) {
         super.onActivityResult(requestCode, resultCode, data)
-        if (requestCode == REQ_UNLOCK || requestCode == REQ_SETTINGS || requestCode == REQ_HOST) {
+        if (requestCode == REQ_UNLOCK || requestCode == REQ_SETTINGS || requestCode == REQ_HOST || requestCode == REQ_HISTORY || requestCode == REQ_NOTES) {
             authInProgress = false
             skipNextLock = true
             if (resultCode == RESULT_OK) onAuthOk(requestCode)
@@ -1319,7 +1321,9 @@ class MainActivity : Activity() {
             showPanel(PANEL_SETTINGS)
         } else if (req == REQ_HOST) {
             leaveGuest()
-        }
+        } else if (req == REQ_HISTORY) {
+    showPanel(PANEL_HISTORY)
+}
     }
 
     private fun enterGuest() {
