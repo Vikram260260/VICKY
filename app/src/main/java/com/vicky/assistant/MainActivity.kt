@@ -28,6 +28,7 @@ import android.os.Bundle
 import android.os.SystemClock
 import android.provider.AlarmClock
 import android.provider.CalendarContract
+import android.provider.Settings
 import android.speech.RecognitionListener
 import android.speech.RecognizerIntent
 import android.speech.SpeechRecognizer
@@ -552,6 +553,15 @@ class MainActivity : Activity() {
         applyMode()
         setState(ST_IDLE)
         refreshLockUi()
+        
+        // Floating Bubble / Voice Wake चालू हो तो सर्विस शुरू करें
+        if (prefs.getBoolean("bubble_on", false) || prefs.getBoolean("bubble_wake", false)) {
+            try {
+                if (Build.VERSION.SDK_INT >= 26) startForegroundService(Intent(this, BubbleService::class.java))
+                else startService(Intent(this, BubbleService::class.java))
+            } catch (e: Exception) { }
+        }
+        
         mainLayout.requestFocus()
     }
 
@@ -1143,6 +1153,45 @@ nt.minLines = 3
         val diag = label("APP: " + packageName + "\nSHA-1: " + signatureSha1(), 10f, Pal.dim, false)
         diag.setTextIsSelectable(true)
         add(diag, 8)
+
+        sec("FLOATING BUBBLE (MINI ARC)")
+        add(switchRow("Floating Bubble दिखाएँ", prefs.getBoolean("bubble_on", false)) { v ->
+            if (v) {
+                if (Build.VERSION.SDK_INT >= 23 && !Settings.canDrawOverlays(this)) {
+                    toast("अन्य ऐप्स के ऊपर दिखाने की अनुमति दें")
+                    try {
+                        startActivity(Intent(Settings.ACTION_MANAGE_OVERLAY_PERMISSION, Uri.parse("package:$packageName")))
+                    } catch (e: Exception) { }
+                    prefs.edit().putBoolean("bubble_on", false).apply()
+                    populateSettings()
+                    return@switchRow
+                }
+                prefs.edit().putBoolean("bubble_on", true).apply()
+                try {
+                    if (Build.VERSION.SDK_INT >= 26) startForegroundService(Intent(this, BubbleService::class.java))
+                    else startService(Intent(this, BubbleService::class.java))
+                } catch (e: Exception) { }
+            } else {
+                prefs.edit().putBoolean("bubble_on", false).apply()
+                stopService(Intent(this, BubbleService::class.java))
+            }
+        }, 6)
+        add(switchRow("Voice Wake (Vicky आओ / जाओ / सवाल)", prefs.getBoolean("bubble_wake", false)) { v ->
+            prefs.edit().putBoolean("bubble_wake", v).apply()
+            try {
+                if (Build.VERSION.SDK_INT >= 26) startForegroundService(Intent(this, BubbleService::class.java))
+                else startService(Intent(this, BubbleService::class.java))
+            } catch (e: Exception) { }
+        }, 6)
+        val accB = hudButton(
+            if (VickyAccessibilityService.instance != null) "SCREEN READING: ON" else "SCREEN READING चालू करें",
+            false, Pal.accent
+        )
+        accB.setOnClickListener {
+            try { startActivity(Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS)) } catch (e: Exception) { }
+        }
+        add(accB, 8)
+        add(label("बबल: 1 टैप = बोलकर पूछें, 2 टैप = VICKY खोलें, लंबा दबाकर = हटाएँ। बोलें: 'Vicky ...' सवाल, 'Vicky जाओ', 'Vicky आओ'", 10f, Pal.dim, false), 6)
 
         sec("PRIVACY")
         val hb = hudButton("VIEW HISTORY (" + memory.historyCount() + ")", false, Pal.accent)
