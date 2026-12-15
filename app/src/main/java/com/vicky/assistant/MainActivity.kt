@@ -532,7 +532,6 @@ class MainActivity : Activity() {
         prefs = getSharedPreferences("vicky_prefs", MODE_PRIVATE)
         memory = MemoryStore(prefs)
         
-        // यहाँ onSyncMerged कॉलबैक जोड़ा गया है
         drive = DriveSync(this, memory, { text -> 
             runOnUiThread { addMsg(false, text) } 
         }, {
@@ -554,8 +553,8 @@ class MainActivity : Activity() {
         setState(ST_IDLE)
         refreshLockUi()
         
-        // Floating Bubble / Voice Wake चालू हो तो सर्विस शुरू करें
-        if (prefs.getBoolean("bubble_on", false) || prefs.getBoolean("bubble_wake", false)) {
+        // अब सिर्फ़ bubble_on देखेंगे (Voice Wake हटा दिया)
+        if (prefs.getBoolean("bubble_on", false)) {
             try {
                 if (Build.VERSION.SDK_INT >= 26) startForegroundService(Intent(this, BubbleService::class.java))
                 else startService(Intent(this, BubbleService::class.java))
@@ -1042,10 +1041,10 @@ class MainActivity : Activity() {
         nameField = nm
         add(nm, 6)
         sec("MEMORY NOTES (Hidden)")
-val nt = EditText(this)
-styleField(nt, true)
-nt.inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_PASSWORD or InputType.TYPE_TEXT_FLAG_MULTI_LINE
-nt.minLines = 3
+        val nt = EditText(this)
+        styleField(nt, true)
+        nt.inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_PASSWORD or InputType.TYPE_TEXT_FLAG_MULTI_LINE
+        nt.minLines = 3
         nt.gravity = Gravity.TOP
         nt.setText(memory.notesSnapshot().joinToString("\n"))
         notesField = nt
@@ -1176,13 +1175,6 @@ nt.minLines = 3
                 stopService(Intent(this, BubbleService::class.java))
             }
         }, 6)
-        add(switchRow("Voice Wake (Vicky आओ / जाओ / सवाल)", prefs.getBoolean("bubble_wake", false)) { v ->
-            prefs.edit().putBoolean("bubble_wake", v).apply()
-            try {
-                if (Build.VERSION.SDK_INT >= 26) startForegroundService(Intent(this, BubbleService::class.java))
-                else startService(Intent(this, BubbleService::class.java))
-            } catch (e: Exception) { }
-        }, 6)
         val accB = hudButton(
             if (VickyAccessibilityService.instance != null) "SCREEN READING: ON" else "SCREEN READING चालू करें",
             false, Pal.accent
@@ -1191,7 +1183,7 @@ nt.minLines = 3
             try { startActivity(Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS)) } catch (e: Exception) { }
         }
         add(accB, 8)
-        add(label("बबल: 1 टैप = बोलकर पूछें, 2 टैप = VICKY खोलें, लंबा दबाकर = हटाएँ। बोलें: 'Vicky ...' सवाल, 'Vicky जाओ', 'Vicky आओ'", 10f, Pal.dim, false), 6)
+        add(label("बबल: 1 टैप = बोलकर पूछें, 2 टैप = VICKY खोलें, लंबा दबाकर = हटाएँ", 10f, Pal.dim, false), 6)
 
         sec("PRIVACY")
         val hb = hudButton("VIEW HISTORY (" + memory.historyCount() + ")", false, Pal.accent)
@@ -1371,8 +1363,8 @@ nt.minLines = 3
         } else if (req == REQ_HOST) {
             leaveGuest()
         } else if (req == REQ_HISTORY) {
-    showPanel(PANEL_HISTORY)
-}
+            showPanel(PANEL_HISTORY)
+        }
     }
 
     private fun enterGuest() {
@@ -1543,7 +1535,6 @@ nt.minLines = 3
     private fun restoreContext() {
         history.clear()
         val list = memory.historySnapshot()
-        // यहाँ हमने लिमिट बढ़ाकर 30 कर दी है (30 * 2 = 60 मैसेज)
         val from = maxOf(0, list.size - 30)
         for (i in from until list.size) {
             history.add(Pair(true, list[i].q))
@@ -2281,7 +2272,6 @@ nt.minLines = 3
     }
 
     private fun callApi(apiKey: String, model: String, search: Boolean): String {
-        // यहाँ हमने लिमिट 20 से बढ़ाकर 50 कर दी है
         var h: List<Pair<Boolean, String>> = history.takeLast(50)
         if (h.isNotEmpty() && !h[0].first) h = h.drop(1)
 
