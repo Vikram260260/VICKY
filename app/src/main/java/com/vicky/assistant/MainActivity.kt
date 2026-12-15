@@ -567,6 +567,11 @@ class MainActivity : Activity() {
     override fun onResume() {
         super.onResume()
         resumed = true
+        if (prefs.getBoolean("bubble_dirty", false)) {
+    prefs.edit().putBoolean("bubble_dirty", false).apply()
+    if (!guest) restoreContext()
+    drive.scheduleSync()
+}
         if (authInProgress) return
         if (skipNextLock) {
             skipNextLock = false
