@@ -164,7 +164,6 @@ private class MiniArcView(ctx: Context) : View(ctx) {
             canvas.drawPath(path, line)
         }
 
-        // बैटरी बचाने के लिए आइडल में धीमा 5 fps
         if (state == BST_IDLE) postInvalidateDelayed(200) else postInvalidateOnAnimation()
     }
 
@@ -180,6 +179,7 @@ class BubbleService : Service() {
 
     private lateinit var prefs: SharedPreferences
     private lateinit var wm: WindowManager
+    private lateinit var memory: MemoryStore
     private var arcView: MiniArcView? = null
     private val handler = Handler(Looper.getMainLooper())
 
@@ -194,6 +194,7 @@ class BubbleService : Service() {
     override fun onCreate() {
         super.onCreate()
         prefs = getSharedPreferences("vicky_prefs", MODE_PRIVATE)
+        memory = MemoryStore(prefs)
         wm = getSystemService(Context.WINDOW_SERVICE) as WindowManager
         tts = TextToSpeech(this) { st -> ttsReady = (st == TextToSpeech.SUCCESS) }
         createNotificationChannel()
@@ -269,9 +270,7 @@ class BubbleService : Service() {
         var dragging = false; var lastTap = 0L; var longPressed = false
         val singleTap = Runnable { askFromBubble() }
 
-        // स्क्रीन की ऊँचाई/चौड़ाई
         val metrics = resources.displayMetrics
-        val screenW = metrics.widthPixels
         val screenH = metrics.heightPixels
 
         val longPressRunnable = Runnable {
@@ -296,7 +295,7 @@ class BubbleService : Service() {
                     val dy = ev.rawY - downY
                     if (abs(dx) > dp(8) || abs(dy) > dp(8)) {
                         dragging = true
-                        handler.removeCallbacks(longPressRunnable) // हिलने पर लॉन्ग-प्रेस रद्द
+                        handler.removeCallbacks(longPressRunnable)
                     }
                     if (dragging) {
                         params.x = startX + dx.toInt()
@@ -309,7 +308,6 @@ class BubbleService : Service() {
                     handler.removeCallbacks(longPressRunnable)
                     if (!longPressed) {
                         if (dragging) {
-                            // अगर स्क्रीन के नीचे (होम बटन के पास) छोड़ा गया है, तो हटा दें
                             val nearBottom = params.y + size >= screenH - dp(80)
                             if (nearBottom) {
                                 prefs.edit().putBoolean("bubble_on", false).apply()
@@ -403,7 +401,15 @@ class BubbleService : Service() {
         recognizer?.startListening(i)
     }
 
-    private fun askNow(q: String) {
+    private fun askNow(qIn: String) {
+        val q = qIn.trim()
+        // "याद रखो / remember..." जैसे स्थानीय कमांड यहीं पकड़ें
+        val handledLocal = tryLocalCommand(q)
+        if (handledLocal != null) {
+            isAsking = false
+            answerOut(handledLocal, saveReply = false)
+            return
+        }
         arcView?.state = BST_THINK
         val screen = VickyAccessibilityService.currentScreenText()
         Thread {
@@ -412,15 +418,54 @@ class BubbleService : Service() {
             } catch (e: Exception) {
                 "क्षमा करें, अभी जवाब नहीं मिल पाया।"
             }
-            handler.post { answerOut(ans) }
+            handler.post { onModelReply(q, ans) }
         }.start()
+    }
+
+    private fun tryLocalCommand(raw: String): String? {
+        val t = raw.lowercase(Locale.ROOT).trim()
+        val starts = listOf("remember that ", "remember ", "याद रखो कि ", "याद रखो ", "yaad rakho ")
+        for (p in starts) {
+            if (t.startsWith(p) && t.length > p.length + 2) {
+                val text = raw.trim().substring(p.length).trim()
+                memory.addNote(text)
+                notifyChanged()
+                return "ठीक है, याद रख लिया।"
+            }
+        }
+        val ends = listOf(
+            "याद रखो", "याद रखना", "याद रखिए", "याद कर लो", "सुरक्षित कर लो", "सुरक्षित रखो",
+            "सेव कर लो", "सेव कर दो", "नोट कर लो", "yaad rakho", "yaad rakhna", "save kar lo",
+            "note kar lo", "remember this", "save this", "note this"
+        )
+        for (p in ends) {
+            if (t.endsWith(p) && t.length > p.length + 4) {
+                val text = raw.trim().substring(0, raw.trim().length - p.length).trim().trimEnd('।', '.', ',', ' ')
+                if (text.isNotEmpty()) {
+                    memory.addNote(text)
+                    notifyChanged()
+                    return "ठीक है, याद रख लिया।"
+                }
+            }
+        }
+        return null
+    }
+
+    private fun notifyChanged() {
+        // मुख्य ऐप को संकेत दें कि नया डेटा आया है
+        prefs.edit().putBoolean("bubble_dirty", true).apply()
     }
 
     private fun askGeminiQuick(question: String, screenText: String): String {
         val enc = prefs.getString("k", null) ?: return "API key सेट नहीं है।"
         val apiKey = MemoryStore.decrypt(enc) ?: return "API key नहीं पढ़ी जा सकी।"
         val model = prefs.getString("model", "gemini-3.8-flash") ?: "gemini-3.8-flash"
-        val sys = "You are VICKY, a personal assistant. Reply in the user's language, 1-2 short sentences, plain text, no markdown, no actions. If screen text is provided, use it to answer about what is on screen. Screen text (may be empty): $screenText"
+        val notes = memory.notesSnapshot()
+        val notesBlock = if (notes.isNotEmpty()) {
+            "\nFacts remembered about the owner:\n" + notes.takeLast(40).joinToString("\n") { "- $it" }
+        } else ""
+        val owner = memory.ownerName()
+        val sys = "You are VICKY, a personal assistant for $owner. Reply in the user's language, 1-2 short sentences, plain text, no markdown, no actions.$notesBlock\nIf screen text is provided, use it to answer about what is on screen. Screen text (may be empty): $screenText"
         val steps = JSONArray().put(
             JSONObject().put("type", "user_input").put(
                 "content", JSONArray().put(JSONObject().put("type", "text").put("text", question))
@@ -455,7 +500,17 @@ class BubbleService : Service() {
         return out.toString().trim().ifEmpty { "जवाब खाली आया।" }
     }
 
-    private fun answerOut(text: String) {
+    private fun onModelReply(q: String, ans: String) {
+        val clean = ans.replace("**", "").replace("__", "").replace("`", "").trim()
+        // बातचीत History में सेव करें ताकि मुख्य ऐप को भी याद रहे
+        try {
+            memory.addHistory(System.currentTimeMillis(), q, clean)
+            notifyChanged()
+        } catch (e: Exception) { }
+        answerOut(clean, saveReply = false)
+    }
+
+    private fun answerOut(text: String, saveReply: Boolean) {
         val clean = text.replace("**", "").replace("__", "").replace("`", "").trim()
         isAsking = false
         isSpeaking = true
