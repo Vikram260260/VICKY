@@ -1045,16 +1045,46 @@ class MainActivity : Activity() {
         nm.setText(memory.ownerName())
         nameField = nm
         add(nm, 6)
-        sec("MEMORY NOTES (Hidden)")
-        val nt = EditText(this)
-        styleField(nt, true)
-        nt.inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_PASSWORD or InputType.TYPE_TEXT_FLAG_MULTI_LINE
-        nt.minLines = 3
-        nt.gravity = Gravity.TOP
-        nt.setText(memory.notesSnapshot().joinToString("\n"))
-        notesField = nt
-        add(nt, 6)
-        add(label("Say: “याद रखो कि …” / “remember that …”", 10f, Pal.dim, false), 6)
+        sec("MEMORY NOTES")
+val noteCount = memory.notesSnapshot().size
+val notesBtn = hudButton("MEMORY NOTES ($noteCount) — EDIT / VIEW", false, Pal.accent)
+notesBtn.setOnClickListener {
+    val dialogBox = LinearLayout(this)
+    dialogBox.orientation = LinearLayout.VERTICAL
+    dialogBox.setPadding(dp(16), dp(8), dp(16), dp(8))
+    val edit = EditText(this)
+    styleField(edit, false)
+    edit.inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_FLAG_MULTI_LINE
+    edit.minLines = 6
+    edit.maxLines = 12
+    edit.gravity = Gravity.TOP
+    edit.setText(memory.notesSnapshot().joinToString("\n"))
+    dialogBox.addView(edit, LinearLayout.LayoutParams(
+        ViewGroup.LayoutParams.MATCH_PARENT, dp(220)
+    ))
+    val hint = label("हर लाइन एक नोट है। \"याद रखो...\" बोलने पर अपने आप जुड़ता है।", 10f, Pal.dim, false)
+    dialogBox.addView(hint, LinearLayout.LayoutParams(
+        ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT
+    ).apply { topMargin = dp(6) })
+    AlertDialog.Builder(this)
+        .setTitle("Memory Notes")
+        .setView(dialogBox)
+        .setPositiveButton("SAVE") { _, _ ->
+            val lines = ArrayList<String>()
+            for (ln in edit.text.toString().split("\n")) {
+                val s = ln.trim()
+                if (s.isNotEmpty() && !lines.contains(s)) lines.add(s)
+            }
+            memory.setNotes(lines)
+            drive.scheduleSync()
+            populateSettings()
+        }
+        .setNegativeButton("CANCEL", null)
+        .show()
+}
+notesField = null
+add(notesBtn, 6)
+add(label("Say: “याद रखो कि …” / “remember that …”", 10f, Pal.dim, false), 6)
 
         sec("THEME")
         add(dropdown(listOf("Dark", "Light", "System"), prefs.getInt("mode", 0)) { setMode(it) }, 6)
