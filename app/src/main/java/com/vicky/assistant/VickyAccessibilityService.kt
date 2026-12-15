@@ -45,18 +45,29 @@ class VickyAccessibilityService : AccessibilityService() {
         queue.add(root)
         val seen = HashSet<String>()
         var nodes = 0
-        while (queue.isNotEmpty() && nodes < 250 && sb.length < 1600) {
+        while (queue.isNotEmpty() && nodes < 350 && sb.length < 2500) {
             val node = queue.poll() ?: continue
             nodes++
-            val editable = node.isEditable
-            if (node.isPassword || editable) {
+
+            if (node.isPassword || node.isEditable) {
                 // पासवर्ड और टाइपिंग बॉक्स कभी न पढ़ें
             } else {
+                val cls = node.className?.toString() ?: ""
                 val t = node.text?.toString()?.trim().orEmpty()
                 val d = node.contentDescription?.toString()?.trim().orEmpty()
+
+                // WebView/Chromium/Compose जैसे कस्टम व्यूज़ के लिए अलग हैंडलिंग
+                if (cls.contains("WebView") || cls.contains("Chromium") || cls.contains("Compose")) {
+                    val web = if (t.isNotEmpty()) t else d
+                    if (web.isNotEmpty() && seen.add(web)) {
+                        sb.append(web).append(". ")
+                    }
+                }
+
                 if (t.isNotEmpty() && seen.add(t)) sb.append(t).append(". ")
                 if (d.isNotEmpty() && d != t && seen.add(d)) sb.append(d).append(". ")
             }
+
             for (i in 0 until node.childCount) {
                 val ch = node.getChild(i)
                 if (ch != null) queue.add(ch)
