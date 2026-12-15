@@ -164,7 +164,8 @@ private class MiniArcView(ctx: Context) : View(ctx) {
             canvas.drawPath(path, line)
         }
 
-        postInvalidateOnAnimation()
+        // बैटरी बचाने के लिए आइडल में धीमा 5 fps, सक्रिय होने पर सामान्य
+        if (state == BST_IDLE) postInvalidateDelayed(200) else postInvalidateOnAnimation()
     }
 
     private fun lerpColor(a: Int, b: Int, f: Float): Int {
@@ -185,24 +186,10 @@ class BubbleService : Service() {
     private var tts: TextToSpeech? = null
     private var ttsReady = false
     private var recognizer: SpeechRecognizer? = null
-    private var wakeRecognizer: SpeechRecognizer? = null
 
     private var isAsking = false
     private var isSpeaking = false
     private var bubbleVisible = false
-    private var wakeRunning = false
-
-    private val wakeRunnable = object : Runnable {
-        override fun run() {
-            wakeRunning = false
-            if (!prefs.getBoolean("bubble_wake", false)) return
-            if (isAsking || isSpeaking) {
-                handler.postDelayed(this, 1000)
-                return
-            }
-            startWakeListening()
-        }
-    }
 
     override fun onCreate() {
         super.onCreate()
@@ -215,11 +202,6 @@ class BubbleService : Service() {
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         startForegroundSafe()
         if (prefs.getBoolean("bubble_on", false)) showBubble() else hideBubble()
-        if (prefs.getBoolean("bubble_wake", false)) {
-            scheduleWake(600)
-        } else {
-            stopWake()
-        }
         return START_STICKY
     }
 
@@ -249,20 +231,19 @@ class BubbleService : Service() {
                 .build()
         }
         try {
-            if (Build.VERSION.SDK_INT >= 29) {
-                val type = if (Build.VERSION.SDK_INT >= 34) {
-                    ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE or ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE
-                } else {
-                    ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE
-                }
+            // अब माइक्रोफोन प्रकार की ज़रूरत नहीं, सिर्फ़ specialUse
+            val type = if (Build.VERSION.SDK_INT >= 34) {
+                ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE
+            } else {
+                0
+            }
+            if (Build.VERSION.SDK_INT >= 29 && type != 0) {
                 startForeground(9001, notif, type)
             } else {
                 startForeground(9001, notif)
             }
         } catch (e: Exception) {
-            try {
-                startForeground(9001, notif)
-            } catch (x: Exception) { }
+            try { startForeground(9001, notif) } catch (x: Exception) { }
         }
     }
 
@@ -362,7 +343,6 @@ class BubbleService : Service() {
             openMainApp()
             return
         }
-        stopWake()
         isAsking = true
         arcView?.state = BST_LISTEN
         if (recognizer == null) {
@@ -377,7 +357,6 @@ class BubbleService : Service() {
             override fun onError(e: Int) {
                 isAsking = false
                 arcView?.state = BST_IDLE
-                scheduleWake(900)
             }
             override fun onResults(r: Bundle?) {
                 val list = r?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION)
@@ -385,7 +364,6 @@ class BubbleService : Service() {
                 if (q.isBlank()) {
                     isAsking = false
                     arcView?.state = BST_IDLE
-                    scheduleWake(900)
                     return
                 }
                 askNow(q)
@@ -461,7 +439,6 @@ class BubbleService : Service() {
         if (engine == null || !ttsReady) {
             isSpeaking = false
             arcView?.state = BST_IDLE
-            scheduleWake(900)
             return
         }
         val hindi = clean.any { it in '\u0900'..'\u097F' }
@@ -474,132 +451,20 @@ class BubbleService : Service() {
                 handler.post {
                     isSpeaking = false
                     arcView?.state = BST_IDLE
-                    scheduleWake(900)
                 }
             }
             override fun onError(id: String?) {
                 handler.post {
                     isSpeaking = false
                     arcView?.state = BST_IDLE
-                    scheduleWake(900)
                 }
             }
         })
         engine.speak(clean, TextToSpeech.QUEUE_FLUSH, null, "bubble_reply")
     }
 
-    private fun scheduleWake(delay: Long) {
-        if (!prefs.getBoolean("bubble_wake", false)) return
-        handler.removeCallbacks(wakeRunnable)
-        handler.postDelayed(wakeRunnable, delay)
-    }
-
-    private fun startWakeListening() {
-        if (wakeRunning) return
-        if (isAsking || isSpeaking) {
-            scheduleWake(900)
-            return
-        }
-        if (checkSelfPermission(Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED) {
-            scheduleWake(2000)
-            return
-        }
-        wakeRunning = true
-        if (wakeRecognizer == null) {
-            wakeRecognizer = SpeechRecognizer.createSpeechRecognizer(this)
-        }
-        wakeRecognizer?.setRecognitionListener(object : RecognitionListener {
-            override fun onReadyForSpeech(p: Bundle?) {}
-            override fun onBeginningOfSpeech() {}
-            override fun onRmsChanged(r: Float) {}
-            override fun onBufferReceived(b: ByteArray?) {}
-            override fun onEndOfSpeech() {}
-            override fun onError(e: Int) {
-                wakeRunning = false
-                scheduleWake(1200)
-            }
-            override fun onResults(r: Bundle?) {
-                wakeRunning = false
-                val list = r?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION)
-                val raw = if (!list.isNullOrEmpty()) list[0] else ""
-                handleWakeText(raw)
-                scheduleWake(700)
-            }
-            override fun onPartialResults(p: Bundle?) {
-                val list = p?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION)
-                val raw = if (!list.isNullOrEmpty()) list[0] else ""
-                if (looksLikeQuestion(raw)) {
-                    try { wakeRecognizer?.cancel() } catch (e: Exception) { }
-                    wakeRunning = false
-                    handler.removeCallbacks(wakeRunnable)
-                    askNow(raw.trim())
-                }
-            }
-            override fun onEvent(e: Int, p: Bundle?) {}
-        })
-        val i = Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH)
-        i.putExtra(RecognizerIntent.EXTRA_LANGUAGE_MODEL, RecognizerIntent.LANGUAGE_MODEL_FREE_FORM)
-        i.putExtra(RecognizerIntent.EXTRA_LANGUAGE, prefs.getString("lang", "hi-IN") ?: "hi-IN")
-        i.putExtra(RecognizerIntent.EXTRA_PARTIAL_RESULTS, true)
-        i.putExtra(RecognizerIntent.EXTRA_MAX_RESULTS, 1)
-        try { wakeRecognizer?.startListening(i) } catch (e: Exception) { wakeRunning = false }
-    }
-
-    private fun looksLikeQuestion(raw: String): Boolean {
-        val t = raw.lowercase(Locale.ROOT).trim()
-        if (t.isEmpty()) return false
-        val wake = listOf("vicky", "विकी", "विकि", "viki", "vicky,")
-        return wake.any { t.startsWith(it) || t.contains(" $it ") } && t.length > 6
-    }
-
-    private fun handleWakeText(rawIn: String): Boolean {
-        val raw = rawIn.lowercase(Locale.ROOT).trim()
-        if (raw.isEmpty()) return false
-        val hideWords = listOf(
-            "vicky jao", "vicky jaao", "leave from here", "vicky leave",
-            "vicky hato", "vicky hat jao", "विकी जाओ", "विकी हटो",
-            "विकी हट जाओ", "vicky band karo", "vicky chup"
-        )
-        val showWords = listOf(
-            "vicky aao", "vicky aa jao", "vicky yahan aao", "vicky yahaan aao",
-            "vicky wapas aao", "विकी आओ", "विकी आ जाओ",
-            "विकी यहाँ आओ", "विकी यहां आओ", "vicky yaha aao"
-        )
-        if (hideWords.any { raw.contains(it) }) {
-            if (bubbleVisible) {
-                prefs.edit().putBoolean("bubble_on", false).apply()
-                hideBubble()
-                Toast.makeText(this, "VICKY हट गया", Toast.LENGTH_SHORT).show()
-            }
-            return true
-        }
-        if (showWords.any { raw.contains(it) }) {
-            if (!bubbleVisible) {
-                prefs.edit().putBoolean("bubble_on", true).apply()
-                showBubble()
-            }
-            return true
-        }
-        if (looksLikeQuestion(raw)) {
-            try { wakeRecognizer?.cancel() } catch (e: Exception) { }
-            wakeRunning = false
-            handler.removeCallbacks(wakeRunnable)
-            askNow(rawIn.trim())
-            return true
-        }
-        return false
-    }
-
-    private fun stopWake() {
-        handler.removeCallbacks(wakeRunnable)
-        wakeRunning = false
-        try { wakeRecognizer?.cancel() } catch (e: Exception) { }
-    }
-
     override fun onDestroy() {
-        stopWake()
         recognizer?.destroy()
-        wakeRecognizer?.destroy()
         tts?.stop()
         tts?.shutdown()
         hideBubble()
