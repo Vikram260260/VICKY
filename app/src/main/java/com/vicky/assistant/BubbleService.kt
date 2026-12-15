@@ -35,6 +35,8 @@ import android.view.WindowManager
 import android.widget.Toast
 import org.json.JSONArray
 import org.json.JSONObject
+import java.text.SimpleDateFormat
+import java.util.Date
 import java.util.Locale
 import kotlin.math.abs
 import kotlin.math.cos
@@ -403,7 +405,6 @@ class BubbleService : Service() {
 
     private fun askNow(qIn: String) {
         val q = qIn.trim()
-        // "याद रखो / remember..." जैसे स्थानीय कमांड यहीं पकड़ें
         val handledLocal = tryLocalCommand(q)
         if (handledLocal != null) {
             isAsking = false
@@ -424,13 +425,33 @@ class BubbleService : Service() {
 
     private fun tryLocalCommand(raw: String): String? {
         val t = raw.lowercase(Locale.ROOT).trim()
+        val hi = raw.any { it in '\u0900'..'\u097F' }
+        fun r(h: String, e: String): String = if (hi) h else e
+
+        // सटीक समय और तारीख का लोकल जवाब (AI की गलती से बचने के लिए)
+        val timePats = listOf(
+            "what time", "current time", "what is the date", "today's date", "what day is it",
+            "kitne baje", "kitna baja", "time kya", "samay kya",
+            "aaj ki tarikh", "aaj ki date", "date kya", "aaj kaun sa din",
+            "कितने बजे", "कितना बजा", "टाइम क्या", "समय क्या", "अभी का समय",
+            "समय बताओ", "टाइम बताओ", "समय बता", "आज की तारीख", "आज की डेट",
+            "डेट क्या", "तारीख क्या", "आज कौन सा दिन", "आज क्या दिन", "कौन सा दिन है"
+        )
+        if (timePats.any { t.contains(it) }) {
+            val now = Date()
+            val loc = if (hi) Locale("hi", "IN") else Locale.ENGLISH
+            val dateS = SimpleDateFormat("EEEE, d MMMM yyyy", loc).format(now)
+            val timeS = SimpleDateFormat("h:mm a", loc).format(now)
+            return r("अभी समय $timeS है। आज $dateS है।", "It is $timeS, $dateS.")
+        }
+
         val starts = listOf("remember that ", "remember ", "याद रखो कि ", "याद रखो ", "yaad rakho ")
         for (p in starts) {
             if (t.startsWith(p) && t.length > p.length + 2) {
                 val text = raw.trim().substring(p.length).trim()
                 memory.addNote(text)
                 notifyChanged()
-                return "ठीक है, याद रख लिया।"
+                return r("ठीक है, याद रख लिया।", "Noted. I will remember that.")
             }
         }
         val ends = listOf(
@@ -444,7 +465,7 @@ class BubbleService : Service() {
                 if (text.isNotEmpty()) {
                     memory.addNote(text)
                     notifyChanged()
-                    return "ठीक है, याद रख लिया।"
+                    return r("ठीक है, याद रख लिया।", "Noted. I will remember that.")
                 }
             }
         }
@@ -452,7 +473,6 @@ class BubbleService : Service() {
     }
 
     private fun notifyChanged() {
-        // मुख्य ऐप को संकेत दें कि नया डेटा आया है
         prefs.edit().putBoolean("bubble_dirty", true).apply()
     }
 
@@ -465,7 +485,12 @@ class BubbleService : Service() {
             "\nFacts remembered about the owner:\n" + notes.takeLast(40).joinToString("\n") { "- $it" }
         } else ""
         val owner = memory.ownerName()
-        val sys = "You are VICKY, a personal assistant for $owner. Reply in the user's language, 1-2 short sentences, plain text, no markdown, no actions.$notesBlock\nIf screen text is provided, use it to answer about what is on screen. Screen text (may be empty): $screenText"
+
+        val nowEn = SimpleDateFormat("EEEE, d MMMM yyyy, h:mm a", Locale.ENGLISH).format(Date())
+        val nowHi = SimpleDateFormat("EEEE, d MMMM yyyy, h:mm a", Locale("hi", "IN")).format(Date())
+        val timeContext = "\nCURRENT DEVICE DATE AND TIME (exact local time—ALWAYS use this for any time/date question): $nowEn | $nowHi."
+
+        val sys = "You are VICKY, a personal assistant for $owner. Reply in the user's language, 1-2 short sentences, plain text, no markdown, no actions.$notesBlock$timeContext\nIf screen text is provided, use it to answer about what is on screen. Screen text (may be empty): $screenText"
         val steps = JSONArray().put(
             JSONObject().put("type", "user_input").put(
                 "content", JSONArray().put(JSONObject().put("type", "text").put("text", question))
@@ -502,7 +527,6 @@ class BubbleService : Service() {
 
     private fun onModelReply(q: String, ans: String) {
         val clean = ans.replace("**", "").replace("__", "").replace("`", "").trim()
-        // बातचीत History में सेव करें ताकि मुख्य ऐप को भी याद रहे
         try {
             memory.addHistory(System.currentTimeMillis(), q, clean)
             notifyChanged()
