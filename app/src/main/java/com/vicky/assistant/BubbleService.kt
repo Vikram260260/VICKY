@@ -164,7 +164,7 @@ private class MiniArcView(ctx: Context) : View(ctx) {
             canvas.drawPath(path, line)
         }
 
-        // बैटरी बचाने के लिए आइडल में धीमा 5 fps, सक्रिय होने पर सामान्य
+        // बैटरी बचाने के लिए आइडल में धीमा 5 fps
         if (state == BST_IDLE) postInvalidateDelayed(200) else postInvalidateOnAnimation()
     }
 
@@ -231,7 +231,6 @@ class BubbleService : Service() {
                 .build()
         }
         try {
-            // अब माइक्रोफोन प्रकार की ज़रूरत नहीं, सिर्फ़ specialUse
             val type = if (Build.VERSION.SDK_INT >= 34) {
                 ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE
             } else {
@@ -265,9 +264,22 @@ class BubbleService : Service() {
             x = prefs.getInt("bubble_x", dp(16))
             y = prefs.getInt("bubble_y", dp(220))
         }
+
         var downX = 0f; var downY = 0f; var startX = 0; var startY = 0
-        var dragging = false; var lastTap = 0L
+        var dragging = false; var lastTap = 0L; var longPressed = false
         val singleTap = Runnable { askFromBubble() }
+
+        // स्क्रीन की ऊँचाई/चौड़ाई
+        val metrics = resources.displayMetrics
+        val screenW = metrics.widthPixels
+        val screenH = metrics.heightPixels
+
+        val longPressRunnable = Runnable {
+            longPressed = true
+            prefs.edit().putBoolean("bubble_on", false).apply()
+            hideBubble()
+            Toast.makeText(this, "बबल हटा दिया (Settings से फिर चालू करें)", Toast.LENGTH_SHORT).show()
+        }
 
         v.setOnTouchListener { _, ev ->
             when (ev.actionMasked) {
@@ -275,12 +287,17 @@ class BubbleService : Service() {
                     downX = ev.rawX; downY = ev.rawY
                     startX = params.x; startY = params.y
                     dragging = false
+                    longPressed = false
+                    handler.postDelayed(longPressRunnable, 600L)
                     true
                 }
                 MotionEvent.ACTION_MOVE -> {
                     val dx = ev.rawX - downX
                     val dy = ev.rawY - downY
-                    if (abs(dx) > dp(6) || abs(dy) > dp(6)) dragging = true
+                    if (abs(dx) > dp(8) || abs(dy) > dp(8)) {
+                        dragging = true
+                        handler.removeCallbacks(longPressRunnable) // हिलने पर लॉन्ग-प्रेस रद्द
+                    }
                     if (dragging) {
                         params.x = startX + dx.toInt()
                         params.y = startY + dy.toInt()
@@ -289,30 +306,38 @@ class BubbleService : Service() {
                     true
                 }
                 MotionEvent.ACTION_UP -> {
-                    if (dragging) {
-                        prefs.edit().putInt("bubble_x", params.x).putInt("bubble_y", params.y).apply()
-                    } else {
-                        val now = SystemClock.uptimeMillis()
-                        if (now - lastTap < 320L) {
-                            handler.removeCallbacks(singleTap)
-                            lastTap = 0L
-                            openMainApp()
+                    handler.removeCallbacks(longPressRunnable)
+                    if (!longPressed) {
+                        if (dragging) {
+                            // अगर स्क्रीन के नीचे (होम बटन के पास) छोड़ा गया है, तो हटा दें
+                            val nearBottom = params.y + size >= screenH - dp(80)
+                            if (nearBottom) {
+                                prefs.edit().putBoolean("bubble_on", false).apply()
+                                hideBubble()
+                                Toast.makeText(this, "बबल हटा दिया", Toast.LENGTH_SHORT).show()
+                            } else {
+                                prefs.edit().putInt("bubble_x", params.x).putInt("bubble_y", params.y).apply()
+                            }
                         } else {
-                            lastTap = now
-                            handler.postDelayed(singleTap, 320L)
+                            val now = SystemClock.uptimeMillis()
+                            if (now - lastTap < 320L) {
+                                handler.removeCallbacks(singleTap)
+                                lastTap = 0L
+                                openMainApp()
+                            } else {
+                                lastTap = now
+                                handler.postDelayed(singleTap, 320L)
+                            }
                         }
                     }
                     true
                 }
-                MotionEvent.ACTION_CANCEL -> true
+                MotionEvent.ACTION_CANCEL -> {
+                    handler.removeCallbacks(longPressRunnable)
+                    true
+                }
                 else -> false
             }
-        }
-        v.setOnLongClickListener {
-            prefs.edit().putBoolean("bubble_on", false).apply()
-            hideBubble()
-            Toast.makeText(this, "बबल हटा दिया (Settings से फिर चालू करें)", Toast.LENGTH_SHORT).show()
-            true
         }
         try {
             wm.addView(v, params)
