@@ -593,14 +593,21 @@ class MainActivity : Activity() {
     }
 
     override fun onPause() {
-        super.onPause()
-        resumed = false
-        pausedAt = System.currentTimeMillis()
-        typeToken++
+    super.onPause()
+    resumed = false
+    pausedAt = System.currentTimeMillis()
+    // स्क्रीन बंद होने पर माइक बंद न करें, सिर्फ़ टाइपिंग रोकें
+    typeToken++
+    // recognizer?.cancel()  <-- हटा दें
+    // listening = false     <-- हटा दें
+    if (state == ST_LISTEN && prefs.getBoolean("conv", false)) {
+        // Continuous voice चालू है तो सुनते रहने दें
+    } else if (state == ST_LISTEN) {
         recognizer?.cancel()
         listening = false
-        if (state == ST_LISTEN) setState(ST_IDLE)
+        setState(ST_IDLE)
     }
+}
 
     override fun onDestroy() {
         super.onDestroy()
