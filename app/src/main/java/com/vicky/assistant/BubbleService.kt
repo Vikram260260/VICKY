@@ -403,9 +403,6 @@ class BubbleService : Service() {
             override fun onError(e: Int) {
                 isAsking = false
                 arcView?.state = BST_IDLE
-                if (prefs.getBoolean("conv", false)) {
-                    handler.postDelayed({ askFromBubble() }, 1000)
-                }
             }
             override fun onResults(r: Bundle?) {
                 val list = r?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION)
@@ -413,9 +410,6 @@ class BubbleService : Service() {
                 if (q.isBlank()) {
                     isAsking = false
                     arcView?.state = BST_IDLE
-                    if (prefs.getBoolean("conv", false)) {
-                        handler.postDelayed({ askFromBubble() }, 1000)
-                    }
                     return
                 }
                 askNow(q)
@@ -569,9 +563,6 @@ class BubbleService : Service() {
         if (engine == null || !ttsReady) {
             isSpeaking = false
             arcView?.state = BST_IDLE
-            if (prefs.getBoolean("conv", false)) {
-                handler.postDelayed({ askFromBubble() }, 1000)
-            }
             return
         }
         acquireWakeLock()
@@ -586,9 +577,6 @@ class BubbleService : Service() {
                     isSpeaking = false
                     releaseWakeLock()
                     arcView?.state = BST_IDLE
-                    if (prefs.getBoolean("conv", false)) {
-                        handler.postDelayed({ askFromBubble() }, 800)
-                    }
                 }
             }
             override fun onError(id: String?) {
@@ -596,9 +584,6 @@ class BubbleService : Service() {
                     isSpeaking = false
                     releaseWakeLock()
                     arcView?.state = BST_IDLE
-                    if (prefs.getBoolean("conv", false)) {
-                        handler.postDelayed({ askFromBubble() }, 800)
-                    }
                 }
             }
         })
