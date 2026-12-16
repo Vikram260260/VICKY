@@ -22,6 +22,7 @@ import android.os.Bundle
 import android.os.Handler
 import android.os.IBinder
 import android.os.Looper
+import android.os.PowerManager
 import android.os.SystemClock
 import android.speech.RecognitionListener
 import android.speech.RecognizerIntent
@@ -192,6 +193,7 @@ class BubbleService : Service() {
     private var isAsking = false
     private var isSpeaking = false
     private var bubbleVisible = false
+    private var wakeLock: PowerManager.WakeLock? = null
 
     override fun onCreate() {
         super.onCreate()
@@ -250,6 +252,23 @@ class BubbleService : Service() {
     }
 
     private fun dp(v: Int): Int = (v * resources.displayMetrics.density).toInt()
+
+    private fun acquireWakeLock() {
+        try {
+            val pm = getSystemService(Context.POWER_SERVICE) as PowerManager
+            if (wakeLock == null) {
+                wakeLock = pm.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "VickyBubble:voice")
+                wakeLock?.setReferenceCounted(false)
+            }
+            wakeLock?.acquire(5 * 60 * 1000L)
+        } catch (e: Exception) { }
+    }
+
+    private fun releaseWakeLock() {
+        try {
+            if (wakeLock?.isHeld == true) wakeLock?.release()
+        } catch (e: Exception) { }
+    }
 
     private fun showBubble() {
         if (bubbleVisible || arcView != null) return
@@ -428,7 +447,6 @@ class BubbleService : Service() {
         val hi = raw.any { it in '\u0900'..'\u097F' }
         fun r(h: String, e: String): String = if (hi) h else e
 
-        // सटीक समय और तारीख का लोकल जवाब (AI की गलती से बचने के लिए)
         val timePats = listOf(
             "what time", "current time", "what is the date", "today's date", "what day is it",
             "kitne baje", "kitna baja", "time kya", "samay kya",
@@ -545,6 +563,7 @@ class BubbleService : Service() {
             arcView?.state = BST_IDLE
             return
         }
+        acquireWakeLock()
         val hindi = clean.any { it in '\u0900'..'\u097F' }
         engine.language = if (hindi) Locale("hi", "IN") else Locale("en", "IN")
         engine.setPitch(0.85f)
@@ -554,12 +573,14 @@ class BubbleService : Service() {
             override fun onDone(id: String?) {
                 handler.post {
                     isSpeaking = false
+                    releaseWakeLock()
                     arcView?.state = BST_IDLE
                 }
             }
             override fun onError(id: String?) {
                 handler.post {
                     isSpeaking = false
+                    releaseWakeLock()
                     arcView?.state = BST_IDLE
                 }
             }
@@ -568,6 +589,7 @@ class BubbleService : Service() {
     }
 
     override fun onDestroy() {
+        releaseWakeLock()
         recognizer?.destroy()
         tts?.stop()
         tts?.shutdown()
