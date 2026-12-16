@@ -1045,10 +1045,13 @@ class MainActivity : Activity() {
         nm.setText(memory.ownerName())
         nameField = nm
         add(nm, 6)
-        sec("MEMORY NOTES")
-val noteCount = memory.notesSnapshot().size
-val notesBtn = hudButton("MEMORY NOTES ($noteCount) — EDIT / VIEW", false, Pal.accent)
-notesBtn.setOnClickListener {
+                sec("MEMORY NOTES")
+        val noteCount = memory.notesSnapshot().size
+        val notesBtn = hudButton("MEMORY NOTES ($noteCount) — EDIT / VIEW", false, Pal.accent)
+        notesBtn.setOnClickListener { authenticate(REQ_NOTES) }
+        notesField = null
+        add(notesBtn, 6)
+        add(label("Say: “याद रखो कि …” / “remember that …”", 10f, Pal.dim, false), 6)
     val dialogBox = LinearLayout(this)
     dialogBox.orientation = LinearLayout.VERTICAL
     dialogBox.setPadding(dp(16), dp(8), dp(16), dp(8))
@@ -1231,7 +1234,40 @@ add(label("Say: “याद रखो कि …” / “remember that …”",
         done.setOnClickListener { closeSettings() }
         add(done, 26)
     }
-
+    private fun showNotesDialog() {
+        val dialogBox = LinearLayout(this)
+        dialogBox.orientation = LinearLayout.VERTICAL
+        dialogBox.setPadding(dp(16), dp(8), dp(16), dp(8))
+        val edit = EditText(this)
+        styleField(edit, false)
+        edit.inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_FLAG_MULTI_LINE
+        edit.minLines = 6
+        edit.maxLines = 12
+        edit.gravity = Gravity.TOP
+        edit.setText(memory.notesSnapshot().joinToString("\n"))
+        dialogBox.addView(edit, LinearLayout.LayoutParams(
+            ViewGroup.LayoutParams.MATCH_PARENT, dp(220)
+        ))
+        val hint = label("हर लाइन एक नोट है। \"याद रखो...\" बोलने पर अपने आप जुड़ता है।", 10f, Pal.dim, false)
+        dialogBox.addView(hint, LinearLayout.LayoutParams(
+            ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT
+        ).apply { topMargin = dp(6) })
+        AlertDialog.Builder(this)
+            .setTitle("Memory Notes")
+            .setView(dialogBox)
+            .setPositiveButton("SAVE") { _, _ ->
+                val lines = ArrayList<String>()
+                for (ln in edit.text.toString().split("\n")) {
+                    val s = ln.trim()
+                    if (s.isNotEmpty() && !lines.contains(s)) lines.add(s)
+                }
+                memory.setNotes(lines)
+                drive.scheduleSync()
+                populateSettings()
+            }
+            .setNegativeButton("CANCEL", null)
+            .show()
+    }
     private fun populateHistory() {
         histBox.removeAllViews()
         val list = memory.historySnapshot()
@@ -1397,8 +1433,10 @@ add(label("Say: “याद रखो कि …” / “remember that …”",
             showPanel(PANEL_SETTINGS)
         } else if (req == REQ_HOST) {
             leaveGuest()
-        } else if (req == REQ_HISTORY) {
+               } else if (req == REQ_HISTORY) {
             showPanel(PANEL_HISTORY)
+        } else if (req == REQ_NOTES) {
+            showNotesDialog()
         }
     }
 
