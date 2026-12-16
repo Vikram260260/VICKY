@@ -593,19 +593,15 @@ class MainActivity : Activity() {
     }
 
       override fun onPause() {
-        super.onPause()
-        resumed = false
-        pausedAt = System.currentTimeMillis()
-        // स्क्रीन बंद होने पर माइक बंद न करें, सिर्फ़ टाइपिंग रोकें
-        typeToken++
-        if (state == ST_LISTEN && prefs.getBoolean("conv", false)) {
-            // Continuous voice चालू है तो सुनते रहने दें
-        } else if (state == ST_LISTEN) {
-            recognizer?.cancel()
-            listening = false
-            setState(ST_IDLE)
-        }
-    }
+    super.onPause()
+    resumed = false
+    pausedAt = System.currentTimeMillis()
+    typeToken++
+    recognizer?.cancel()
+    listening = false
+    if (state == ST_LISTEN) setState(ST_IDLE)
+    // नोट: TTS नहीं रोकेंगे—WakeLock जवाब पूरा बोलने देगा
+      }
 
     override fun onDestroy() {
         super.onDestroy()
@@ -2019,14 +2015,13 @@ class MainActivity : Activity() {
             setState(ST_IDLE)
             when (error) {
                                 SpeechRecognizer.ERROR_NO_MATCH, SpeechRecognizer.ERROR_SPEECH_TIMEOUT -> {
-                    idleTimeouts++
-                    if (idleTimeouts < 3) {
-                        restartListeningSoon()
-                    } else if (prefs.getBoolean("conv", false)) {
-                        idleTimeouts = 0
-                        restartListeningSoon()
-                    }
-                }
+    idleTimeouts++
+    if (idleTimeouts < 3) {
+        restartListeningSoon()
+    } else if (prefs.getBoolean("conv", false)) {
+        toast("Continuous voice रुक गया")
+    }
+                                }
                 SpeechRecognizer.ERROR_RECOGNIZER_BUSY, SpeechRecognizer.ERROR_CLIENT -> {}
                 SpeechRecognizer.ERROR_INSUFFICIENT_PERMISSIONS -> toast("Mic की अनुमति दें")
                 SpeechRecognizer.ERROR_NETWORK, SpeechRecognizer.ERROR_NETWORK_TIMEOUT -> toast("Voice के लिए internet चाहिए")
@@ -2050,11 +2045,11 @@ class MainActivity : Activity() {
     }
 
         private fun restartListeningSoon() {
-        if (!prefs.getBoolean("conv", false)) return
-        window.decorView.postDelayed({
-            if (unlocked && panel == PANEL_NONE && state == ST_IDLE && !listening && !sendBusy) toggleVoice()
-        }, 800)
-    }
+    if (!prefs.getBoolean("conv", false)) return
+    window.decorView.postDelayed({
+        if (resumed && unlocked && panel == PANEL_NONE && state == ST_IDLE && !listening && !sendBusy) toggleVoice()
+    }, 800)
+        }
 
     private fun toggleVoice() {
         if (sendBusy || panel != PANEL_NONE) return
