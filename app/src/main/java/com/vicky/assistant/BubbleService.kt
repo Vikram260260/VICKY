@@ -381,8 +381,7 @@ class BubbleService : Service() {
         i.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_SINGLE_TOP)
         try { startActivity(i) } catch (e: Exception) { }
     }
-
-    private fun askFromBubble() {
+        private fun askFromBubble() {
         if (isAsking || isSpeaking) return
         if (checkSelfPermission(Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED) {
             Toast.makeText(this, "पहले VICKY ऐप में Mic की अनुमति दें", Toast.LENGTH_SHORT).show()
