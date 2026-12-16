@@ -1059,7 +1059,6 @@ class MainActivity : Activity() {
         notesField = null
         add(notesBtn, 6)
         add(label("Say: “याद रखो कि …” / “remember that …”", 10f, Pal.dim, false), 6)
-
         sec("THEME")
         add(dropdown(listOf("Dark", "Light", "System"), prefs.getInt("mode", 0)) { setMode(it) }, 6)
         sec("AUTO-LOCK AFTER")
