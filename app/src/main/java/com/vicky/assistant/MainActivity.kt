@@ -25,6 +25,7 @@ import android.media.AudioTrack
 import android.net.Uri
 import android.os.Build
 import android.os.Bundle
+import android.os.PowerManager
 import android.os.SystemClock
 import android.provider.AlarmClock
 import android.provider.CalendarContract
@@ -507,6 +508,7 @@ class MainActivity : Activity() {
     private var ttsReady = false
     private var ttsBlocked = false
     private var audioTrack: AudioTrack? = null
+    private var wakeLock: PowerManager.WakeLock? = null
     private var speakToken = 0
     private var typeToken = 0
     private var state = ST_IDLE
@@ -531,9 +533,9 @@ class MainActivity : Activity() {
         super.onCreate(savedInstanceState)
         prefs = getSharedPreferences("vicky_prefs", MODE_PRIVATE)
         memory = MemoryStore(prefs)
-        
-        drive = DriveSync(this, memory, { text -> 
-            runOnUiThread { addMsg(false, text) } 
+
+        drive = DriveSync(this, memory, { text ->
+            runOnUiThread { addMsg(false, text) }
         }, {
             runOnUiThread {
                 restoreContext()
@@ -541,7 +543,7 @@ class MainActivity : Activity() {
                 if (panel == PANEL_SETTINGS) populateSettings()
             }
         })
-        
+
         langTag = prefs.getString("lang", "hi-IN") ?: "hi-IN"
         lockMs = prefs.getLong("lock_ms", 60000L)
         guest = prefs.getBoolean("guest", false)
@@ -552,15 +554,14 @@ class MainActivity : Activity() {
         applyMode()
         setState(ST_IDLE)
         refreshLockUi()
-        
-        // अब सिर्फ़ bubble_on देखेंगे (Voice Wake हटा दिया)
+
         if (prefs.getBoolean("bubble_on", false)) {
             try {
                 if (Build.VERSION.SDK_INT >= 26) startForegroundService(Intent(this, BubbleService::class.java))
                 else startService(Intent(this, BubbleService::class.java))
             } catch (e: Exception) { }
         }
-        
+
         mainLayout.requestFocus()
     }
 
@@ -568,10 +569,10 @@ class MainActivity : Activity() {
         super.onResume()
         resumed = true
         if (prefs.getBoolean("bubble_dirty", false)) {
-    prefs.edit().putBoolean("bubble_dirty", false).apply()
-    if (!guest) restoreContext()
-    drive.scheduleSync()
-}
+            prefs.edit().putBoolean("bubble_dirty", false).apply()
+            if (!guest) restoreContext()
+            drive.scheduleSync()
+        }
         if (authInProgress) return
         if (skipNextLock) {
             skipNextLock = false
@@ -595,11 +596,16 @@ class MainActivity : Activity() {
         super.onPause()
         resumed = false
         pausedAt = System.currentTimeMillis()
-        stopEverything()
+        typeToken++
+        recognizer?.cancel()
+        listening = false
+        if (state == ST_LISTEN) setState(ST_IDLE)
     }
 
     override fun onDestroy() {
         super.onDestroy()
+        stopSpeakingQuiet()
+        releaseWakeLock()
         recognizer?.destroy()
         tts?.stop()
         tts?.shutdown()
@@ -1045,49 +1051,14 @@ class MainActivity : Activity() {
         nm.setText(memory.ownerName())
         nameField = nm
         add(nm, 6)
-                sec("MEMORY NOTES")
+
+        sec("MEMORY NOTES")
         val noteCount = memory.notesSnapshot().size
         val notesBtn = hudButton("MEMORY NOTES ($noteCount) — EDIT / VIEW", false, Pal.accent)
         notesBtn.setOnClickListener { authenticate(REQ_NOTES) }
         notesField = null
         add(notesBtn, 6)
         add(label("Say: “याद रखो कि …” / “remember that …”", 10f, Pal.dim, false), 6)
-    val dialogBox = LinearLayout(this)
-    dialogBox.orientation = LinearLayout.VERTICAL
-    dialogBox.setPadding(dp(16), dp(8), dp(16), dp(8))
-    val edit = EditText(this)
-    styleField(edit, false)
-    edit.inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_FLAG_MULTI_LINE
-    edit.minLines = 6
-    edit.maxLines = 12
-    edit.gravity = Gravity.TOP
-    edit.setText(memory.notesSnapshot().joinToString("\n"))
-    dialogBox.addView(edit, LinearLayout.LayoutParams(
-        ViewGroup.LayoutParams.MATCH_PARENT, dp(220)
-    ))
-    val hint = label("हर लाइन एक नोट है। \"याद रखो...\" बोलने पर अपने आप जुड़ता है।", 10f, Pal.dim, false)
-    dialogBox.addView(hint, LinearLayout.LayoutParams(
-        ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT
-    ).apply { topMargin = dp(6) })
-    AlertDialog.Builder(this)
-        .setTitle("Memory Notes")
-        .setView(dialogBox)
-        .setPositiveButton("SAVE") { _, _ ->
-            val lines = ArrayList<String>()
-            for (ln in edit.text.toString().split("\n")) {
-                val s = ln.trim()
-                if (s.isNotEmpty() && !lines.contains(s)) lines.add(s)
-            }
-            memory.setNotes(lines)
-            drive.scheduleSync()
-            populateSettings()
-        }
-        .setNegativeButton("CANCEL", null)
-        .show()
-}
-notesField = null
-add(notesBtn, 6)
-add(label("Say: “याद रखो कि …” / “remember that …”", 10f, Pal.dim, false), 6)
 
         sec("THEME")
         add(dropdown(listOf("Dark", "Light", "System"), prefs.getInt("mode", 0)) { setMode(it) }, 6)
@@ -1234,6 +1205,7 @@ add(label("Say: “याद रखो कि …” / “remember that …”",
         done.setOnClickListener { closeSettings() }
         add(done, 26)
     }
+
     private fun showNotesDialog() {
         val dialogBox = LinearLayout(this)
         dialogBox.orientation = LinearLayout.VERTICAL
@@ -1268,6 +1240,7 @@ add(label("Say: “याद रखो कि …” / “remember that …”",
             .setNegativeButton("CANCEL", null)
             .show()
     }
+
     private fun populateHistory() {
         histBox.removeAllViews()
         val list = memory.historySnapshot()
@@ -1433,7 +1406,7 @@ add(label("Say: “याद रखो कि …” / “remember that …”",
             showPanel(PANEL_SETTINGS)
         } else if (req == REQ_HOST) {
             leaveGuest()
-               } else if (req == REQ_HISTORY) {
+        } else if (req == REQ_HISTORY) {
             showPanel(PANEL_HISTORY)
         } else if (req == REQ_NOTES) {
             showNotesDialog()
@@ -1507,6 +1480,23 @@ add(label("Say: “याद रखो कि …” / “remember that …”",
         }
     }
 
+    private fun acquireWakeLock() {
+        try {
+            val pm = getSystemService(Context.POWER_SERVICE) as PowerManager
+            if (wakeLock == null) {
+                wakeLock = pm.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "Vicky:voice")
+                wakeLock?.setReferenceCounted(false)
+            }
+            wakeLock?.acquire(5 * 60 * 1000L)
+        } catch (e: Exception) { }
+    }
+
+    private fun releaseWakeLock() {
+        try {
+            if (wakeLock?.isHeld == true) wakeLock?.release()
+        } catch (e: Exception) { }
+    }
+
     private fun stopSpeakingQuiet() {
         speakToken++
         tts?.stop()
@@ -1525,6 +1515,7 @@ add(label("Say: “याद रखो कि …” / “remember that …”",
             } catch (e: Exception) {
             }
         }
+        releaseWakeLock()
     }
 
     private fun stopEverything() {
@@ -2150,6 +2141,7 @@ add(label("Say: “याद रखो कि …” / “remember that …”",
             override fun onStart(utteranceId: String?) {}
             override fun onDone(utteranceId: String?) {
                 if (utteranceId == "last") {
+                    releaseWakeLock()
                     runOnUiThread {
                         setState(ST_IDLE)
                         restartListeningSoon()
@@ -2157,9 +2149,11 @@ add(label("Say: “याद रखो कि …” / “remember that …”",
                 }
             }
             override fun onError(utteranceId: String?) {
+                releaseWakeLock()
                 runOnUiThread { setState(ST_IDLE) }
             }
         })
+        acquireWakeLock()
         setState(ST_SPEAK)
         for (i in chunks.indices) {
             val id = if (i == chunks.size - 1) "last" else "c" + i
@@ -2178,6 +2172,7 @@ add(label("Say: “याद रखो कि …” / “remember that …”",
         val rate = prefs.getFloat("tts_rate", 0.92f)
         val pace = if (rate <= 0.85f) "slow" else if (rate <= 0.95f) "calm" else if (rate <= 1.05f) "normal" else "fast"
         val style = VOICE_STYLES[vi] + ", speaking at a " + pace + " pace"
+        acquireWakeLock()
         setState(ST_SPEAK)
         Thread {
             var played = false
@@ -2197,6 +2192,7 @@ add(label("Say: “याद रखो कि …” / “remember that …”",
             }
             runOnUiThread {
                 if (token == speakToken) {
+                    releaseWakeLock()
                     if (!played && err.isNotEmpty()) {
                         ttsBlocked = true
                         toast("Gemini आवाज़ नहीं चली (" + err + "), फ़ोन की आवाज़ इस्तेमाल हो रही है")
