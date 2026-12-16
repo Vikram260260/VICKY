@@ -588,7 +588,7 @@ class BubbleService : Service() {
         engine.speak(clean, TextToSpeech.QUEUE_FLUSH, null, "bubble_reply")
     }
 
-    override fun onDestroy() {
+        override fun onDestroy() {
         releaseWakeLock()
         recognizer?.destroy()
         tts?.stop()
