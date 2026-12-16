@@ -592,22 +592,20 @@ class MainActivity : Activity() {
         }
     }
 
-    override fun onPause() {
-    super.onPause()
-    resumed = false
-    pausedAt = System.currentTimeMillis()
-    // स्क्रीन बंद होने पर माइक बंद न करें, सिर्फ़ टाइपिंग रोकें
-    typeToken++
-    // recognizer?.cancel()  <-- हटा दें
-    // listening = false     <-- हटा दें
-    if (state == ST_LISTEN && prefs.getBoolean("conv", false)) {
-        // Continuous voice चालू है तो सुनते रहने दें
-    } else if (state == ST_LISTEN) {
-        recognizer?.cancel()
-        listening = false
-        setState(ST_IDLE)
+      override fun onPause() {
+        super.onPause()
+        resumed = false
+        pausedAt = System.currentTimeMillis()
+        // स्क्रीन बंद होने पर माइक बंद न करें, सिर्फ़ टाइपिंग रोकें
+        typeToken++
+        if (state == ST_LISTEN && prefs.getBoolean("conv", false)) {
+            // Continuous voice चालू है तो सुनते रहने दें
+        } else if (state == ST_LISTEN) {
+            recognizer?.cancel()
+            listening = false
+            setState(ST_IDLE)
+        }
     }
-}
 
     override fun onDestroy() {
         super.onDestroy()
@@ -2020,12 +2018,13 @@ class MainActivity : Activity() {
             listening = false
             setState(ST_IDLE)
             when (error) {
-                SpeechRecognizer.ERROR_NO_MATCH, SpeechRecognizer.ERROR_SPEECH_TIMEOUT -> {
+                                SpeechRecognizer.ERROR_NO_MATCH, SpeechRecognizer.ERROR_SPEECH_TIMEOUT -> {
                     idleTimeouts++
                     if (idleTimeouts < 3) {
                         restartListeningSoon()
                     } else if (prefs.getBoolean("conv", false)) {
-                        toast("Continuous voice रुक गया")
+                        idleTimeouts = 0
+                        restartListeningSoon()
                     }
                 }
                 SpeechRecognizer.ERROR_RECOGNIZER_BUSY, SpeechRecognizer.ERROR_CLIENT -> {}
@@ -2050,10 +2049,10 @@ class MainActivity : Activity() {
         override fun onEvent(eventType: Int, params: Bundle?) {}
     }
 
-    private fun restartListeningSoon() {
+        private fun restartListeningSoon() {
         if (!prefs.getBoolean("conv", false)) return
         window.decorView.postDelayed({
-            if (resumed && unlocked && panel == PANEL_NONE && state == ST_IDLE && !listening && !sendBusy) toggleVoice()
+            if (unlocked && panel == PANEL_NONE && state == ST_IDLE && !listening && !sendBusy) toggleVoice()
         }, 800)
     }
 
