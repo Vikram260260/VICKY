@@ -600,7 +600,6 @@ class MainActivity : Activity() {
     recognizer?.cancel()
     listening = false
     if (state == ST_LISTEN) setState(ST_IDLE)
-    // नोट: TTS नहीं रोकेंगे—WakeLock जवाब पूरा बोलने देगा
       }
 
     override fun onDestroy() {
@@ -2050,7 +2049,6 @@ class MainActivity : Activity() {
         if (resumed && unlocked && panel == PANEL_NONE && state == ST_IDLE && !listening && !sendBusy) toggleVoice()
     }, 800)
         }
-
     private fun toggleVoice() {
         if (sendBusy || panel != PANEL_NONE) return
         if (listening) {
