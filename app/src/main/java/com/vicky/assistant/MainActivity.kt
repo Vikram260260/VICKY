@@ -2276,7 +2276,9 @@ private fun openApp(name: String): Boolean {
         val totalFrames = pcm.size / 2
         var guard = 0
         // 🔋 200 × 50ms = 10 सेकंड (पहले 30s) — बफर खाली होने पर तेज़ी से छोड़ें
-        while (token == speakToken && track.playbackHeadPosition < totalFrames && guard < 200) {
+        val audioMs = (pcm.size.toLong() * 1000L / (2L * rate)).toInt()
+val maxGuard = (audioMs / 50) + 100
+while (token == speakToken && track.playbackHeadPosition < totalFrames && guard < maxGuard) {
             Thread.sleep(50)
             guard++
         }
