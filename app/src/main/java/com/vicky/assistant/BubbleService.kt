@@ -262,7 +262,8 @@ class BubbleService : Service() {
                 wakeLock = pm.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "VickyBubble:voice")
                 wakeLock?.setReferenceCounted(false)
             }
-            wakeLock?.acquire(5 * 60 * 1000L)
+            // 🔋 3 मिनट (पहले 5 मिनट)
+            wakeLock?.acquire(180 * 1000L)
         } catch (e: Exception) { }
     }
 
@@ -374,6 +375,8 @@ class BubbleService : Service() {
         }
         arcView = null
         bubbleVisible = false
+        // 🔋 बबल हटा → सर्विस भी बंद (नोटिफिकेशन और माइक परमिशन इंडिकेटर हट जाएगा)
+        stopSelf()
     }
 
     private fun openMainApp() {
@@ -381,7 +384,8 @@ class BubbleService : Service() {
         i.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_SINGLE_TOP)
         try { startActivity(i) } catch (e: Exception) { }
     }
-        private fun askFromBubble() {
+
+    private fun askFromBubble() {
         if (isAsking || isSpeaking) return
         if (checkSelfPermission(Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED) {
             Toast.makeText(this, "पहले VICKY ऐप में Mic की अनुमति दें", Toast.LENGTH_SHORT).show()
