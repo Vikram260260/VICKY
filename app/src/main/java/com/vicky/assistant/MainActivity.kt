@@ -882,10 +882,22 @@ private fun buildUi(): View {
     hh.addView(label("HISTORY", 18f, Pal.accent, true), LinearLayout.LayoutParams(0, wc, 1f).apply { leftMargin = dp(12) })
     val clearAll = chip("CLEAR ALL")
     clearAll.setTextColor(Pal.red)
-    clearAll.setOnClickListener {
-        memory.deleteAllHistory()
-        drive.scheduleSync()
-        populateHistory()
+        clearAll.setOnClickListener {
+        val n = memory.historyCount()
+        if (n == 0) {
+            toast("हिस्ट्री पहले से ख़ाली है")
+            return@setOnClickListener
+        }
+        android.app.AlertDialog.Builder(this)
+            .setTitle("पूरी हिस्ट्री मिटाएँ?")
+            .setMessage("$n बातचीत मिटेंगी और Drive से भी हट जाएँगी।")
+            .setPositiveButton("मिटाओ") { _, _ ->
+                memory.deleteAllHistory()
+                drive.scheduleSync()
+                populateHistory()
+            }
+            .setNegativeButton("रद्द", null)
+            .show()
     }
     hh.addView(clearAll)
     historyPanel.addView(hh, LinearLayout.LayoutParams(mp, wc))
@@ -1734,10 +1746,28 @@ private fun isSyncRequest(t: String, raw: String): Boolean {
     )
 }
 
+private var pendingConfirm: String? = null
+
 private fun localCommand(raw: String): String? {
     val t = normalize(raw).trim()
     val hi = raw.any { it in '\u0900'..'\u097F' }
     fun r(h: String, e: String): String = if (hi) h else e
+
+    val pc = pendingConfirm
+    if (pc != null) {
+        pendingConfirm = null
+        val tt = t.replace(Regex("[,.।!?\"“”']"), "").trim()
+        val yes = tt == "हाँ मिटाओ" || tt == "हां मिटाओ" || tt == "haan mitao" || tt == "yes delete"
+        if (pc == "del_history") {
+            if (yes) {
+                memory.deleteAllHistory()
+                drive.scheduleSync()
+                clearChat()
+                return r("हिस्ट्री मिटा दी गई।", "History deleted.")
+            }
+            return r("ठीक है, कुछ नहीं मिटाया।", "Okay, nothing was deleted.")
+        }
+    }
 
     if (!guest) {
         val starts = listOf("remember that ", "remember ", "याद रखो कि ", "याद रखो ", "yaad rakho ")
@@ -1791,11 +1821,14 @@ private fun localCommand(raw: String): String? {
             "Drive sync started, the result will appear below.")
     }
 
-    if (tokens.any { it in HIST_W } && tokens.any { it in DEL_W }) {
-        memory.deleteAllHistory()
-        drive.scheduleSync()
-        clearChat()
-        return r("हिस्ट्री मिटा दी गई।", "History deleted.")
+        if (tokens.any { it in HIST_W } && tokens.any { it in DEL_W }) {
+        val n = memory.historyCount()
+        if (n == 0) return r("हिस्ट्री पहले से ख़ाली है।", "History is already empty.")
+        pendingConfirm = "del_history"
+        return r(
+            "⚠️ $n बातचीत मिटेंगी और Drive से भी हट जाएँगी। पक्का मिटाना है तो बोलें: हाँ मिटाओ। कुछ और बोलेंगे तो कुछ नहीं मिटेगा।",
+            "⚠️ $n conversations will be deleted, also from Drive. To confirm, say: yes delete. Anything else cancels."
+        )
     }
     if (tokens.any { it in GUEST_W } && tokens.any { it in MODE_W }) {
         enterGuest()
