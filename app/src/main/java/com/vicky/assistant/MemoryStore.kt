@@ -15,7 +15,7 @@ import javax.crypto.spec.GCMParameterSpec
 
 private const val KEY_ALIAS = "vicky_master_key"
 private const val MEM_MAX_HIST = 300
-private const val MEM_MAX_DELS = 1000
+private const val MEM_MAX_DELS = 100
 private const val MEM_MAX_NDELS = 500
 
 data class HistEntry(val ts: Long, val q: String, val a: String)
