@@ -513,10 +513,10 @@ class BubbleService : Service() {
         val nowHi = SimpleDateFormat("EEEE, d MMMM yyyy, h:mm a", Locale("hi", "IN")).format(Date())
         val timeContext = "\nCURRENT DEVICE DATE AND TIME (exact local time—ALWAYS use this for any time/date question): $nowEn | $nowHi."
 
-        val sys = "You are VICKY, a personal assistant for $owner. Reply in the user's language, 1-2 short sentences, plain text, no markdown, no actions.$notesBlock$timeContext\nIf screen text is provided, use it to answer about what is on screen. Screen text (may be empty): $screenText"
+        val sys = "You are VICKY, a personal assistant for $owner. Reply in the user's language, 1-2 short sentences, plain text, no markdown, no actions.$notesBlock$timeContext\nIf screen text is provided, use it to answer about what is on screen. Screen text (may be empty): ${PrivacyFirewall.mask(screenText)}"
         val steps = JSONArray().put(
             JSONObject().put("type", "user_input").put(
-                "content", JSONArray().put(JSONObject().put("type", "text").put("text", question))
+                "content", JSONArray().put(JSONObject().put("type", "text").put("text", PrivacyFirewall.mask(question))
             )
         )
         val body = JSONObject()
