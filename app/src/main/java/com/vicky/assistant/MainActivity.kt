@@ -1763,12 +1763,17 @@ private fun localCommand(raw: String): String? {
         val saysDel = listOf("मिटा", "हटा", "डिलीट", "डिलिट", "रिमूव", "delete", "mita", "hata", "remove").any { tt.contains(it) }
         val yes = saysYes && saysDel
         if (pc == "del_history") {
-            if (yes) {
+                        if (yes) {
+                val before = memory.historyCount()
                 memory.deleteAllHistory()
-                drive.scheduleSync()
                 clearChat()
-                return r("हिस्ट्री मिटा दी गई।", "History deleted.")
-            }
+                drive.requestSync(force = true, manual = true)
+                val left = memory.historyCount()
+                return r(
+                    "✓ $before बातचीत फ़ोन से मिटा दी गईं (अब $left बची हैं)। Drive अपडेट हो रहा है, उसकी पुष्टि नीचे आएगी।",
+                    "✓ $before conversations deleted from the phone ($left left). Drive is updating, confirmation will follow below."
+                )
+                        }
             return r("ठीक है, कुछ नहीं मिटाया।", "Okay, nothing was deleted.")
         }
         if (pc == "del_sensitive") {
@@ -1780,9 +1785,12 @@ private fun localCommand(raw: String): String? {
                         c++
                     }
                 }
-                drive.scheduleSync()
-                clearChat()
-                return r("$c संवेदनशील बातचीत मिटा दी गईं।", "$c sensitive conversations deleted.")
+                                clearChat()
+                drive.requestSync(force = true, manual = true)
+                return r(
+                    "✓ $c संवेदनशील बातचीत फ़ोन से मिटा दी गईं। Drive अपडेट हो रहा है, उसकी पुष्टि नीचे आएगी।",
+                    "✓ $c sensitive conversations deleted from the phone. Drive is updating, confirmation will follow below."
+                )
             }
             return r("ठीक है, कुछ नहीं मिटाया।", "Okay, nothing was deleted.")
         }
