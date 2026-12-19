@@ -383,9 +383,7 @@ class BubbleService : Service() {
         val i = Intent(this, MainActivity::class.java)
         i.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_SINGLE_TOP)
         try { startActivity(i) } catch (e: Exception) { }
-    }
-
-    private fun askFromBubble() {
+    }    private fun askFromBubble() {
         if (isAsking || isSpeaking) return
         if (checkSelfPermission(Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED) {
             Toast.makeText(this, "पहले VICKY ऐप में Mic की अनुमति दें", Toast.LENGTH_SHORT).show()
@@ -516,7 +514,7 @@ class BubbleService : Service() {
         val sys = "You are VICKY, a personal assistant for $owner. Reply in the user's language, 1-2 short sentences, plain text, no markdown, no actions.$notesBlock$timeContext\nIf screen text is provided, use it to answer about what is on screen. Screen text (may be empty): ${PrivacyFirewall.mask(screenText)}"
         val steps = JSONArray().put(
             JSONObject().put("type", "user_input").put(
-                "content", JSONArray().put(JSONObject().put("type", "text").put("text", PrivacyFirewall.mask(question))
+                "content", JSONArray().put(JSONObject().put("type", "text").put("text", PrivacyFirewall.mask(question)))
             )
         )
         val body = JSONObject()
