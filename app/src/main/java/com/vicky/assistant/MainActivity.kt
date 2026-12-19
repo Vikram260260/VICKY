@@ -29,6 +29,7 @@ import android.os.PowerManager
 import android.os.SystemClock
 import android.provider.AlarmClock
 import android.provider.CalendarContract
+import android.provider.ContactsContract
 import android.provider.Settings
 import android.speech.RecognitionListener
 import android.speech.RecognizerIntent
@@ -74,6 +75,7 @@ private const val REQ_HOST = 104
 private const val REQ_DRIVE = 105
 private const val REQ_HISTORY = 106
 private const val REQ_NOTES = 107
+private const val REQ_CONTACTS = 108
 private const val ST_IDLE = 0
 private const val ST_LISTEN = 1
 private const val ST_THINK = 2
@@ -137,6 +139,8 @@ private val NUM_WORDS = mapOf(
 )
 
 private val ACTION_RE = Regex("\\[\\[ACTION\\s*(\\{.*?\\})\\s*\\]\\]", RegexOption.DOT_MATCHES_ALL)
+private val WIDGET_RE = Regex("\\[\\[WIDGET\\s*(\\{.*?\\})\\s*\\]\\]", RegexOption.DOT_MATCHES_ALL)
+
 private val BASE_PROMPT = """
 You are VICKY, a personal AI voice assistant for one owner. You are calm, disciplined, precise and confident like a professional system.
 Language rule: always reply in the language the user wrote or spoke. Hindi in Devanagari gets Hindi in Devanagari. English gets English. Hinglish (Hindi in Roman letters, or mixed) gets natural Hinglish. Never switch language on your own.
@@ -160,6 +164,12 @@ PHONE ACTIONS: You CAN control this phone through the app. Never say you lack pe
 - Sync or save to Drive: {"a":"sync"}
 - Guest mode on: {"a":"guest"}. Dark mode: {"a":"dark","on":true}. Auto-lock time: {"a":"lock","sec":300}
 - Remember or save a fact for the future. Use this whenever the user asks you to remember, save or keep something, for example "याद रखो", "सुरक्षित कर लो", "save this": {"a":"remember","text":"the fact written clearly"}
+- Draft an email (opens email app compose, does NOT send): {"a":"email_draft","to":"someone@example.com","subject":"short subject","body":"message text"}
+- Open WhatsApp chat with text pre-filled (does NOT send): {"a":"whatsapp","number":"+919876543210","text":"message text"}
+- Look up a contact's phone number: {"a":"contact","name":"Vikram"}
+- Show a checklist card: [[WIDGET {"type":"checklist","title":"title","items":["item 1","item 2"]}]]
+- Show a budget card: [[WIDGET {"type":"budget","title":"title","rows":[["label",1000],["label",2000]],"total":3000}]]
+When showing a checklist or budget, always include one short sentence in the user's language before the WIDGET tag.
 Use the current local date and time from the context line to compute times. Use 24-hour hours. If a time is missing, ask for it in one short question. Use an action only when the user clearly asks for it.
 """.trimIndent()
 
@@ -176,6 +186,7 @@ private fun nowContext(): String {
     val f = SimpleDateFormat("EEEE, d MMMM yyyy, h:mm a", Locale.ENGLISH)
     return "Context (do not mention unless the user asks): the current local date and time is " + f.format(Date()) + "."
 }
+
 private fun lerpColor(a: Int, b: Int, f: Float): Int {
     val r = Color.red(a) + ((Color.red(b) - Color.red(a)) * f).toInt()
     val g = Color.green(a) + ((Color.green(b) - Color.green(a)) * f).toInt()
@@ -435,6 +446,7 @@ private class ArcView(ctx: Context) : View(ctx) {
             fill.color = Pal.alpha(hi, if (pz[i] > 0f) 255 else 90)
             canvas.drawCircle(px[i], py[i], rr * (0.011f + 0.012f * maxOf(0f, pz[i])), fill)
         }
+
         for (o in 0 until 2) {
             canvas.save()
             canvas.rotate((if (o == 0) 28f else -28f) + t * (if (o == 0) 5f else -4f), cx, cy)
@@ -476,6 +488,7 @@ private class ArcView(ctx: Context) : View(ctx) {
         }
     }
 }
+
 class MainActivity : Activity() {
 
     private lateinit var prefs: SharedPreferences
@@ -528,6 +541,7 @@ class MainActivity : Activity() {
     private var langTag = "hi-IN"
     private var idleTimeouts = 0
     private var lastVoiceAt = System.currentTimeMillis()
+    private var pendingContactName: String? = null
 
     private val history = ArrayList<Pair<Boolean, String>>()
     private val shown = ArrayList<Pair<Boolean, String>>()
@@ -662,89 +676,90 @@ class MainActivity : Activity() {
         prefs.edit().putInt("mode", m).apply()
         rebuild()
     }
-
     private fun dp(v: Int): Int = (v * resources.displayMetrics.density).toInt()
 
-    private fun toast(m: String) = Toast.makeText(this, m, Toast.LENGTH_LONG).show()
+private fun toast(m: String) = Toast.makeText(this, m, Toast.LENGTH_LONG).show()
 
-    private fun box(fill: Int, stroke: Int, radiusDp: Int): GradientDrawable {
+private fun box(fill: Int, stroke: Int, radiusDp: Int): GradientDrawable {
+    val g = GradientDrawable()
+    g.setColor(fill)
+    g.cornerRadius = dp(radiusDp).toFloat()
+    g.setStroke(dp(1), stroke)
+    return g
+}
+
+private fun label(text: String, sizeSp: Float, color: Int, bold: Boolean = false): TextView {
+    val t = TextView(this)
+    t.text = text
+    t.textSize = sizeSp
+    t.setTextColor(color)
+    t.typeface = Typeface.create(Typeface.MONOSPACE, if (bold) Typeface.BOLD else Typeface.NORMAL)
+    return t
+}
+
+private fun chip(text: String): TextView {
+    val t = label(text, 13f, Pal.accent, true)
+    t.gravity = Gravity.CENTER
+    t.setPadding(dp(12), dp(8), dp(12), dp(8))
+    t.background = box(Pal.alpha(Pal.accent, 38), Pal.border, 14)
+    return t
+}
+
+private fun hudButton(text: String, filled: Boolean, color: Int): TextView {
+    val b = label(text, 13f, if (filled) Pal.onAccent else color, true)
+    b.gravity = Gravity.CENTER
+    b.setPadding(dp(18), dp(11), dp(18), dp(11))
+    if (filled) {
         val g = GradientDrawable()
-        g.setColor(fill)
-        g.cornerRadius = dp(radiusDp).toFloat()
-        g.setStroke(dp(1), stroke)
-        return g
+        g.setColor(color)
+        g.cornerRadius = dp(24).toFloat()
+        b.background = g
+    } else {
+        b.background = box(Color.TRANSPARENT, color, 24)
     }
+    return b
+}
 
-    private fun label(text: String, sizeSp: Float, color: Int, bold: Boolean = false): TextView {
-        val t = TextView(this)
-        t.text = text
-        t.textSize = sizeSp
-        t.setTextColor(color)
-        t.typeface = Typeface.create(Typeface.MONOSPACE, if (bold) Typeface.BOLD else Typeface.NORMAL)
-        return t
-    }
+private fun styleField(e: EditText, password: Boolean) {
+    e.setTextColor(Pal.text)
+    e.setHintTextColor(Pal.dim)
+    e.background = box(Pal.field, Pal.border, 12)
+    e.setPadding(dp(12), dp(10), dp(12), dp(10))
+    e.inputType = if (password) (InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_PASSWORD) else InputType.TYPE_CLASS_TEXT
+}
 
-    private fun chip(text: String): TextView {
-        val t = label(text, 13f, Pal.accent, true)
-        t.gravity = Gravity.CENTER
-        t.setPadding(dp(12), dp(8), dp(12), dp(8))
-        t.background = box(Pal.alpha(Pal.accent, 38), Pal.border, 14)
-        return t
-    }
+private fun switchRow(text: String, checked: Boolean, onChange: (Boolean) -> Unit): Switch {
+    val sw = Switch(this)
+    sw.text = text
+    sw.setTextColor(Pal.text)
+    sw.isChecked = checked
+    sw.setOnCheckedChangeListener { _, v -> onChange(v) }
+    return sw
+}
 
-    private fun hudButton(text: String, filled: Boolean, color: Int): TextView {
-        val b = label(text, 13f, if (filled) Pal.onAccent else color, true)
-        b.gravity = Gravity.CENTER
-        b.setPadding(dp(18), dp(11), dp(18), dp(11))
-        if (filled) {
-            val g = GradientDrawable()
-            g.setColor(color)
-            g.cornerRadius = dp(24).toFloat()
-            b.background = g
-        } else {
-            b.background = box(Color.TRANSPARENT, color, 24)
-        }
-        return b
+private fun dropdown(labels: List<String>, selected: Int, onPick: (Int) -> Unit): TextView {
+    val t = label((if (selected in labels.indices) labels[selected] else "—") + "  ▾", 14f, Pal.text, true)
+    t.setPadding(dp(14), dp(12), dp(14), dp(12))
+    t.background = box(Pal.field, Pal.border, 12)
+    t.setOnClickListener {
+        AlertDialog.Builder(this)
+            .setItems(labels.toTypedArray()) { _, which ->
+                t.text = labels[which] + "  ▾"
+                onPick(which)
+            }
+            .show()
     }
+    return t
+}
 
-    private fun styleField(e: EditText, password: Boolean) {
-        e.setTextColor(Pal.text)
-        e.setHintTextColor(Pal.dim)
-        e.background = box(Pal.field, Pal.border, 12)
-        e.setPadding(dp(12), dp(10), dp(12), dp(10))
-        e.inputType = if (password) (InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_PASSWORD) else InputType.TYPE_CLASS_TEXT
-    }
+private fun lockLabel(ms: Long): String = when {
+    ms < 0L -> "Never"
+    ms == 0L -> "Instant"
+    ms < 60000L -> (ms / 1000L).toString() + " sec"
+    ms < 3600000L -> (ms / 60000L).toString() + " min"
+    else -> (ms / 3600000L).toString() + " hr"
+}
 
-    private fun switchRow(text: String, checked: Boolean, onChange: (Boolean) -> Unit): Switch {
-        val sw = Switch(this)
-        sw.text = text
-        sw.setTextColor(Pal.text)
-        sw.isChecked = checked
-        sw.setOnCheckedChangeListener { _, v -> onChange(v) }
-        return sw
-    }
-
-    private fun dropdown(labels: List<String>, selected: Int, onPick: (Int) -> Unit): TextView {
-        val t = label((if (selected in labels.indices) labels[selected] else "—") + "  ▾", 14f, Pal.text, true)
-        t.setPadding(dp(14), dp(12), dp(14), dp(12))
-        t.background = box(Pal.field, Pal.border, 12)
-        t.setOnClickListener {
-            AlertDialog.Builder(this)
-                .setItems(labels.toTypedArray()) { _, which ->
-                    t.text = labels[which] + "  ▾"
-                    onPick(which)
-                }
-                .show()
-        }
-        return t
-    }
-    private fun lockLabel(ms: Long): String = when {
-        ms < 0L -> "Never"
-        ms == 0L -> "Instant"
-        ms < 60000L -> (ms / 1000L).toString() + " sec"
-        ms < 3600000L -> (ms / 60000L).toString() + " min"
-        else -> (ms / 3600000L).toString() + " hr"
-    }
 private fun buildUi(): View {
     val mp = ViewGroup.LayoutParams.MATCH_PARENT
     val wc = ViewGroup.LayoutParams.WRAP_CONTENT
@@ -887,10 +902,10 @@ private fun buildUi(): View {
             toast("हिस्ट्री पहले से ख़ाली है")
             return@setOnClickListener
         }
-        android.app.AlertDialog.Builder(this)
+        AlertDialog.Builder(this)
             .setTitle("पूरी हिस्ट्री मिटाएँ?")
             .setMessage("$n बातचीत मिटेंगी और Drive से भी हट जाएँगी।")
-                        .setPositiveButton("मिटाओ") { _, _ ->
+            .setPositiveButton("मिटाओ") { _, _ ->
                 memory.deleteAllHistory()
                 populateHistory()
                 drive.requestSync(force = true, manual = true)
@@ -987,6 +1002,7 @@ private fun populateSettings() {
     fun sec(s: String) {
         add(label(s, 11f, Pal.dim, true), 22)
     }
+
     val head = LinearLayout(this)
     head.orientation = LinearLayout.HORIZONTAL
     head.gravity = Gravity.CENTER_VERTICAL
@@ -1071,6 +1087,7 @@ private fun populateSettings() {
     notesField = null
     add(notesBtn, 6)
     add(label("Say: “याद रखो कि …” / “remember that …”", 10f, Pal.dim, false), 6)
+
     sec("THEME")
     add(dropdown(listOf("Dark", "Light", "System"), prefs.getInt("mode", 0)) { setMode(it) }, 6)
     sec("AUTO-LOCK AFTER")
@@ -1218,6 +1235,7 @@ private fun populateSettings() {
     done.setOnClickListener { closeSettings() }
     add(done, 26)
 }
+
 private fun showNotesDialog() {
     val dialogBox = LinearLayout(this)
     dialogBox.orientation = LinearLayout.VERTICAL
@@ -1252,6 +1270,7 @@ private fun showNotesDialog() {
         .setNegativeButton("CANCEL", null)
         .show()
 }
+
 private fun populateHistory() {
     histBox.removeAllViews()
     val list = memory.historySnapshot()
@@ -1490,585 +1509,759 @@ private fun setState(s: Int) {
         }
     }
 }
-private fun acquireWakeLock() {
-    try {
-        val pm = getSystemService(Context.POWER_SERVICE) as PowerManager
-        if (wakeLock == null) {
-            wakeLock = pm.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "Vicky:voice")
-            wakeLock?.setReferenceCounted(false)
-        }
-        // 🔋 3 मिनट (पहले 5 मिनट) — ज़्यादातर जवाब इससे कम में खत्म
-        wakeLock?.acquire(180 * 1000L)
-    } catch (e: Exception) { }
-}
-
-private fun releaseWakeLock() {
-    try {
-        if (wakeLock?.isHeld == true) wakeLock?.release()
-    } catch (e: Exception) { }
-}
-
-private fun stopSpeakingQuiet() {
-    speakToken++
-    tts?.stop()
-    val t = audioTrack
-    if (t != null) {
+    private fun acquireWakeLock() {
         try {
-            t.pause()
-        } catch (e: Exception) {
-        }
-        try {
-            t.flush()
-        } catch (e: Exception) {
-        }
-        try {
-            t.stop()
-        } catch (e: Exception) {
-        }
-    }
-    releaseWakeLock()
-}
-
-private fun stopEverything() {
-    typeToken++
-    recognizer?.cancel()
-    listening = false
-    stopSpeakingQuiet()
-    if (sendBusy) setState(ST_THINK) else setState(ST_IDLE)
-}
-
-private fun stopSpeaking() {
-    stopSpeakingQuiet()
-    if (state == ST_SPEAK) setState(ST_IDLE)
-}
-
-private fun moodOf(s: String): Int {
-    val t = s.lowercase(Locale.ROOT)
-    if (t.startsWith("⚠")) return 2
-    if (listOf("sorry", "unable", "cannot", "can't", "खेद", "माफ़", "असमर्थ").any { t.contains(it) }) return 3
-    if (listOf("congrat", "great", "excellent", "बधाई", "शानदार", "बढ़िया", "बहुत अच्छा").any { t.contains(it) }) return 1
-    return 0
-}
-
-private fun addBubble(text: String, isUser: Boolean): TextView {
-    val wrapW = ViewGroup.LayoutParams.WRAP_CONTENT
-    val wrap = LinearLayout(this)
-    wrap.orientation = LinearLayout.VERTICAL
-    val tag = label(if (isUser) "YOU" else "VICKY // AI", 9f, Pal.dim, false)
-    val bubble = TextView(this)
-    bubble.text = text
-    bubble.textSize = 15f
-    bubble.setTextColor(Pal.text)
-    bubble.setTextIsSelectable(true)
-    bubble.setPadding(dp(12), dp(8), dp(12), dp(8))
-    bubble.background = if (isUser) box(Pal.userBg, Pal.userBorder, 16) else box(Pal.aiBg, Pal.aiBorder, 16)
-    val side = if (isUser) Gravity.END else Gravity.START
-    wrap.addView(tag, LinearLayout.LayoutParams(wrapW, wrapW).apply {
-        gravity = side
-        bottomMargin = dp(2)
-    })
-    wrap.addView(bubble, LinearLayout.LayoutParams(wrapW, wrapW).apply { gravity = side })
-    chatBox.addView(wrap, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, wrapW).apply {
-        topMargin = dp(6)
-    })
-    scroll.post { scroll.fullScroll(View.FOCUS_DOWN) }
-    return bubble
-}
-private fun addMsg(isUser: Boolean, text: String) {
-    shown.add(Pair(isUser, text))
-    addBubble(text, isUser)
-}
-
-private fun typeInto(tv: TextView, full: String) {
-    val tk = ++typeToken
-    val step = maxOf(1, full.length / 300)
-    var idx = 0
-    val r = object : Runnable {
-        override fun run() {
-            if (tk != typeToken) {
-                tv.text = full
-                return
+            val pm = getSystemService(Context.POWER_SERVICE) as PowerManager
+            if (wakeLock == null) {
+                wakeLock = pm.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "Vicky:voice")
+                wakeLock?.setReferenceCounted(false)
             }
-            idx = minOf(full.length, idx + step)
-            tv.text = full.substring(0, idx)
-            scroll.post { scroll.fullScroll(View.FOCUS_DOWN) }
-            if (idx < full.length) tv.postDelayed(this, 18)
+            wakeLock?.acquire(180 * 1000L)
+        } catch (e: Exception) { }
+    }
+
+    private fun releaseWakeLock() {
+        try {
+            if (wakeLock?.isHeld == true) wakeLock?.release()
+        } catch (e: Exception) { }
+    }
+
+    private fun stopSpeakingQuiet() {
+        speakToken++
+        tts?.stop()
+        val t = audioTrack
+        if (t != null) {
+            try { t.pause() } catch (e: Exception) {}
+            try { t.flush() } catch (e: Exception) {}
+            try { t.stop() } catch (e: Exception) {}
         }
+        releaseWakeLock()
     }
-    tv.post(r)
-}
 
-private fun clearChat() {
-    if (sendBusy) return
-    typeToken++
-    chatBox.removeAllViews()
-    shown.clear()
-    history.clear()
-}
-
-private fun restoreContext() {
-    history.clear()
-    val list = memory.historySnapshot()
-    val from = maxOf(0, list.size - 30)
-    for (i in from until list.size) {
-        history.add(Pair(true, list[i].q))
-        history.add(Pair(false, list[i].a))
+    private fun stopEverything() {
+        typeToken++
+        recognizer?.cancel()
+        listening = false
+        stopSpeakingQuiet()
+        if (sendBusy) setState(ST_THINK) else setState(ST_IDLE)
     }
-}
 
-private fun sendTyped() {
-    val t = input.text.toString()
-    if (t.isBlank()) return
-    input.setText("")
-    submit(t, false)
-}
-
-private fun clean(s: String): String {
-    var t = s.replace("**", "").replace("__", "").replace("`", "")
-    t = t.replace(Regex("(?m)^\\s*[*-]\\s+"), "• ")
-    t = t.replace(Regex("(?m)^#+\\s*"), "")
-    return t.trim()
-}
-
-private fun submit(text: String, fromVoice: Boolean) {
-    val q = text.trim()
-    if (q.isEmpty() || sendBusy) return
-    stopSpeaking()
-    mood = 0
-    addMsg(true, q)
-    val local = localCommand(q)
-    if (local != null) {
-        addMsg(false, local)
-        if (fromVoice) speak(local) else setState(ST_IDLE)
-        return
+    private fun stopSpeaking() {
+        stopSpeakingQuiet()
+        if (state == ST_SPEAK) setState(ST_IDLE)
     }
-    val key = loadKey()
-    if (key == null) {
-        showPanel(PANEL_SETTINGS)
-        return
+
+    private fun moodOf(s: String): Int {
+        val t = s.lowercase(Locale.ROOT)
+        if (t.startsWith("⚠")) return 2
+        if (listOf("sorry", "unable", "cannot", "can't", "खेद", "माफ़", "असमर्थ").any { t.contains(it) }) return 3
+        if (listOf("congrat", "great", "excellent", "बधाई", "शानदार", "बढ़िया", "बहुत अच्छा").any { t.contains(it) }) return 1
+        return 0
     }
-    history.add(Pair(true, if (fromVoice) "[VOICE] " + q else q))
-    val waiting = addBubble("…", false)
-    sendBusy = true
-    setState(ST_THINK)
-    Thread {
-        var failed = false
-        val reply = try {
-            askGemini(key)
-        } catch (e: Exception) {
-            failed = true
-            "⚠️ " + friendly(e)
-        }
-        runOnUiThread { finishReply(waiting, q, reply, failed, fromVoice) }
-    }.start()
-}
 
-private fun finishReply(waiting: TextView, q: String, reply: String, failed: Boolean, fromVoice: Boolean) {
-    sendBusy = false
-    var shownText: String
-    var actions: List<JSONObject> = emptyList()
-    if (failed) {
-        shownText = reply
-        history.removeAt(history.size - 1)
-    } else {
-        val ex = extractActions(reply)
-        actions = ex.second
-        shownText = clean(ex.first)
-        if (shownText.isEmpty()) shownText = "✓"
-        history.add(Pair(false, ex.first))
-        if (!guest) {
-            memory.addHistory(System.currentTimeMillis(), q, shownText)
-            drive.scheduleSync()
-        }
+    private fun addBubble(text: String, isUser: Boolean): TextView {
+        val wrapW = ViewGroup.LayoutParams.WRAP_CONTENT
+        val wrap = LinearLayout(this)
+        wrap.orientation = LinearLayout.VERTICAL
+        val tag = label(if (isUser) "YOU" else "VICKY // AI", 9f, Pal.dim, false)
+        val bubble = TextView(this)
+        bubble.text = text
+        bubble.textSize = 15f
+        bubble.setTextColor(Pal.text)
+        bubble.setTextIsSelectable(true)
+        bubble.setPadding(dp(12), dp(8), dp(12), dp(8))
+        bubble.background = if (isUser) box(Pal.userBg, Pal.userBorder, 16) else box(Pal.aiBg, Pal.aiBorder, 16)
+        val side = if (isUser) Gravity.END else Gravity.START
+        wrap.addView(tag, LinearLayout.LayoutParams(wrapW, wrapW).apply {
+            gravity = side
+            bottomMargin = dp(2)
+        })
+        wrap.addView(bubble, LinearLayout.LayoutParams(wrapW, wrapW).apply { gravity = side })
+        chatBox.addView(wrap, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, wrapW).apply {
+            topMargin = dp(6)
+        })
+        scroll.post { scroll.fullScroll(View.FOCUS_DOWN) }
+        return bubble
     }
-    shown.add(Pair(false, shownText))
-    mood = moodOf(shownText)
-    typeInto(waiting, shownText)
-    val speakIt = !failed && shownText != "✓" && (fromVoice || prefs.getBoolean("speak_typed", false))
-    if (speakIt) speak(shownText) else setState(ST_IDLE)
-    if (!guest) {
-        for (a in actions) runAction(a)
+
+    private fun addMsg(isUser: Boolean, text: String) {
+        shown.add(Pair(isUser, text))
+        addBubble(text, isUser)
     }
-}
-private fun normalize(s: String): String {
-    val sb = StringBuilder()
-    for (ch in s.lowercase(Locale.ROOT)) {
-        if (ch in '\u0966'..'\u096F') sb.append('0' + (ch - '\u0966')) else sb.append(ch)
-    }
-    return sb.toString()
-}
 
-private fun isTimeQuery(t: String): Boolean {
-    val pats = listOf(
-        "what time is it", "what's the time", "what’s the time", "whats the time", "what is the time",
-        "current time", "what is the date", "what's the date", "what’s the date", "today's date",
-        "todays date", "current date", "what day is it", "kitne baje", "kitna baja", "time kya",
-        "samay kya", "aaj ki tarikh", "aaj ki date", "date kya", "aaj kaun sa din",
-        "कितने बजे", "कितना बजा", "टाइम क्या", "समय क्या", "अभी का समय", "आज की तारीख",
-        "आज की डेट", "डेट क्या", "तारीख क्या", "आज कौन सा दिन", "आज क्या दिन", "कौन सा दिन है"
-    )
-    for (p in pats) {
-        if (t.contains(p)) return true
-    }
-    return false
-}
-
-private fun unitMs(tok: String): Long? = when (tok) {
-    "sec", "secs", "second", "seconds", "सेकंड", "सेकेंड", "सेकण्ड" -> 1000L
-    "min", "mins", "minute", "minutes", "मिनट", "मिनिट" -> 60000L
-    "hour", "hours", "hr", "hrs", "घंटा", "घंटे", "घण्टा", "घण्टे", "ghanta", "ghante" -> 3600000L
-    else -> null
-}
-
-private fun parseLock(tokens: List<String>): Long? {
-    for (tk in tokens) {
-        if (tk in NEVER_W) return -1L
-        if (tk in NOW_W) return 0L
-    }
-    for (i in 1 until tokens.size) {
-        val u = unitMs(tokens[i]) ?: continue
-        val n = tokens[i - 1].toIntOrNull() ?: NUM_WORDS[tokens[i - 1]] ?: continue
-        val ms = n.toLong() * u
-        if (ms in 1L..86400000L) return ms
-    }
-    return null
-}
-
-private fun isSyncRequest(t: String, raw: String): Boolean {
-    if (raw.contains("सिंक") || raw.contains("ड्राइव") || raw.contains("बैकअप")) return true
-    val tokens = t.split(Regex("[\\s,.।!?\"“”']+")).filter { it.isNotEmpty() }
-    return tokens.any { it in SYNC_W } && (
-        t.contains("sync") || t.contains("सिंक") || t.contains("drive") || t.contains("ड्राइव") ||
-        t.contains("backup") || t.contains("बैकअप") || t.contains("upload") || t.contains("अपलोड")
-    )
-}
-
-private var pendingConfirm: String? = null
-
-private fun isSensitiveEntry(e: HistEntry): Boolean {
-    val all = e.q + " " + e.a
-    return PrivacyFirewall.mask(all) != all ||
-        Regex("\\[(PAN|PHONE|AADHAAR|EMAIL|ACCOUNT)\\]").containsMatchIn(all)
-}
-
-private fun localCommand(raw: String): String? {
-    val t = normalize(raw).trim()
-    val hi = raw.any { it in '\u0900'..'\u097F' }
-    fun r(h: String, e: String): String = if (hi) h else e
-
-    val pc = pendingConfirm
-    if (pc != null) {
-        pendingConfirm = null
-        val tt = t.replace(Regex("[,.।!?\"“”']"), "").trim()
-        val saysYes = listOf("हाँ", "हां", "haan", "yes", "जी").any { tt.startsWith(it) }
-        val saysDel = listOf("मिटा", "हटा", "डिलीट", "डिलिट", "रिमूव", "delete", "mita", "hata", "remove").any { tt.contains(it) }
-        val yes = saysYes && saysDel
-        if (pc == "del_history") {
-                        if (yes) {
-                val before = memory.historyCount()
-                memory.deleteAllHistory()
-                clearChat()
-                drive.requestSync(force = true, manual = true)
-                val left = memory.historyCount()
-                return r(
-                    "✓ $before बातचीत फ़ोन से मिटा दी गईं (अब $left बची हैं)। Drive अपडेट हो रहा है, उसकी पुष्टि नीचे आएगी।",
-                    "✓ $before conversations deleted from the phone ($left left). Drive is updating, confirmation will follow below."
-                )
-                        }
-            return r("ठीक है, कुछ नहीं मिटाया।", "Okay, nothing was deleted.")
-        }
-        if (pc == "del_sensitive") {
-            if (yes) {
-                var c = 0
-                for (e in memory.historySnapshot()) {
-                    if (isSensitiveEntry(e)) {
-                        memory.deleteHistory(e.ts)
-                        c++
-                    }
+    private fun typeInto(tv: TextView, full: String) {
+        val tk = ++typeToken
+        val step = maxOf(1, full.length / 300)
+        var idx = 0
+        val r = object : Runnable {
+            override fun run() {
+                if (tk != typeToken) {
+                    tv.text = full
+                    return
                 }
-                                clearChat()
-                drive.requestSync(force = true, manual = true)
-                return r(
-                    "✓ $c संवेदनशील बातचीत फ़ोन से मिटा दी गईं। Drive अपडेट हो रहा है, उसकी पुष्टि नीचे आएगी।",
-                    "✓ $c sensitive conversations deleted from the phone. Drive is updating, confirmation will follow below."
-                )
+                idx = minOf(full.length, idx + step)
+                tv.text = full.substring(0, idx)
+                scroll.post { scroll.fullScroll(View.FOCUS_DOWN) }
+                if (idx < full.length) tv.postDelayed(this, 18)
             }
-            return r("ठीक है, कुछ नहीं मिटाया।", "Okay, nothing was deleted.")
+        }
+        tv.post(r)
+    }
+
+    private fun clearChat() {
+        if (sendBusy) return
+        typeToken++
+        chatBox.removeAllViews()
+        shown.clear()
+        history.clear()
+    }
+
+    private fun restoreContext() {
+        history.clear()
+        val list = memory.historySnapshot()
+        val from = maxOf(0, list.size - 30)
+        for (i in from until list.size) {
+            history.add(Pair(true, list[i].q))
+            history.add(Pair(false, list[i].a))
         }
     }
 
-    if (!guest) {
-        val starts = listOf("remember that ", "remember ", "याद रखो कि ", "याद रखो ", "yaad rakho ")
-        for (p in starts) {
-            if (t.startsWith(p) && t.length > p.length + 2) {
-                memory.addNote(raw.trim().substring(p.length).trim())
+    private fun sendTyped() {
+        val t = input.text.toString()
+        if (t.isBlank()) return
+        input.setText("")
+        submit(t, false)
+    }
+
+    private fun clean(s: String): String {
+        var t = s.replace("**", "").replace("__", "").replace("`", "")
+        t = t.replace(Regex("(?m)^\\s*[*-]\\s+"), "• ")
+        t = t.replace(Regex("(?m)^#+\\s*"), "")
+        return t.trim()
+    }
+
+    private fun submit(text: String, fromVoice: Boolean) {
+        val q = text.trim()
+        if (q.isEmpty() || sendBusy) return
+        stopSpeaking()
+        mood = 0
+        addMsg(true, q)
+        val local = localCommand(q)
+        if (local != null) {
+            addMsg(false, local)
+            if (fromVoice) speak(local) else setState(ST_IDLE)
+            return
+        }
+        val key = loadKey()
+        if (key == null) {
+            showPanel(PANEL_SETTINGS)
+            return
+        }
+        history.add(Pair(true, if (fromVoice) "[VOICE] " + q else q))
+        val waiting = addBubble("…", false)
+        sendBusy = true
+        setState(ST_THINK)
+        Thread {
+            var failed = false
+            val reply = try {
+                askGemini(key)
+            } catch (e: Exception) {
+                failed = true
+                "⚠️ " + friendly(e)
+            }
+            runOnUiThread { finishReply(waiting, q, reply, failed, fromVoice) }
+        }.start()
+    }
+
+    private fun finishReply(waiting: TextView, q: String, reply: String, failed: Boolean, fromVoice: Boolean) {
+        sendBusy = false
+        var shownText: String
+        var actions: List<JSONObject> = emptyList()
+        var widgets: List<JSONObject> = emptyList()
+        if (failed) {
+            shownText = reply
+            history.removeAt(history.size - 1)
+        } else {
+            val ex = extractActions(reply)
+            val wex = extractWidgets(ex.first)
+            actions = ex.second
+            widgets = wex.second
+            shownText = clean(wex.first)
+            if (shownText.isEmpty() && widgets.isEmpty()) shownText = "✓"
+            history.add(Pair(false, wex.first))
+            if (!guest) {
+                memory.addHistory(System.currentTimeMillis(), q, shownText)
                 drive.scheduleSync()
-                return r("ठीक है, याद रख लिया।", "Noted. I will remember that.")
             }
         }
-        val ends = listOf(
-            "याद रखो", "याद रखना", "याद रखिए", "याद कर लो", "सुरक्षित कर लो", "सुरक्षित रखो",
-            "सेव कर लो", "सेव कर दो", "नोट कर लो", "yaad rakho", "yaad rakhna", "save kar lo",
-            "note kar lo", "remember this", "save this", "note this"
+        shown.add(Pair(false, shownText))
+        mood = moodOf(shownText)
+        if (shownText.isNotEmpty()) {
+            typeInto(waiting, shownText)
+        } else {
+            (waiting.parent as? ViewGroup)?.visibility = View.GONE
+        }
+        for (w in widgets) addWidget(w)
+        val speakIt = !failed && shownText != "✓" && shownText.isNotEmpty() && (fromVoice || prefs.getBoolean("speak_typed", false))
+        if (speakIt) speak(shownText) else setState(ST_IDLE)
+        if (!guest) {
+            for (a in actions) runAction(a)
+        }
+    }
+
+    private fun normalize(s: String): String {
+        val sb = StringBuilder()
+        for (ch in s.lowercase(Locale.ROOT)) {
+            if (ch in '\u0966'..'\u096F') sb.append('0' + (ch - '\u0966')) else sb.append(ch)
+        }
+        return sb.toString()
+    }
+
+    private fun isTimeQuery(t: String): Boolean {
+        val pats = listOf(
+            "what time is it", "what's the time", "what’s the time", "whats the time", "what is the time",
+            "current time", "what is the date", "what's the date", "what’s the date", "today's date",
+            "todays date", "current date", "what day is it", "kitne baje", "kitna baja", "time kya",
+            "samay kya", "aaj ki tarikh", "aaj ki date", "date kya", "aaj kaun sa din",
+            "कितने बजे", "कितना बजा", "टाइम क्या", "समय क्या", "अभी का समय", "आज की तारीख",
+            "आज की डेट", "डेट क्या", "तारीख क्या", "आज कौन सा दिन", "आज क्या दिन", "कौन सा दिन है"
         )
-        for (p in ends) {
-            if (t.endsWith(p) && t.length > p.length + 4) {
-                memory.addNote(raw.trim().substring(0, raw.trim().length - p.length).trim().trimEnd('।', '.', ',', ' '))
-                drive.scheduleSync()
-                return r("ठीक है, याद रख लिया।", "Noted. I will remember that.")
-            }
+        for (p in pats) {
+            if (t.contains(p)) return true
         }
+        return false
     }
 
-    val tokens = t.split(Regex("[\\s,.।!?\"“”']+")).filter { it.isNotEmpty() }
-    if (tokens.isEmpty() || tokens.size > 10) return null
-
-    if (isTimeQuery(t)) {
-        val now = Date()
-        val loc = if (hi) Locale("hi", "IN") else Locale.ENGLISH
-        val dateS = SimpleDateFormat("EEEE, d MMMM yyyy", loc).format(now)
-        val timeS = SimpleDateFormat("h:mm a", loc).format(now)
-        return r("अभी समय " + timeS + " है। आज " + dateS + " है।", "It is " + timeS + ", " + dateS + ".")
+    private fun unitMs(tok: String): Long? = when (tok) {
+        "sec", "secs", "second", "seconds", "सेकंड", "सेकेंड", "सेकण्ड" -> 1000L
+        "min", "mins", "minute", "minutes", "मिनट", "मिनिट" -> 60000L
+        "hour", "hours", "hr", "hrs", "घंटा", "घंटे", "घण्टा", "घण्टे", "ghanta", "ghante" -> 3600000L
+        else -> null
     }
 
-    if (guest) {
-        if (tokens.any { it in MAIN_W } && tokens.any { it in MODE_W }) {
-            authenticate(REQ_HOST)
-            return r("मुख्य मोड के लिए PIN/फ़िंगरप्रिंट लगाइए।", "Please verify with PIN or fingerprint for main mode.")
+    private fun parseLock(tokens: List<String>): Long? {
+        for (tk in tokens) {
+            if (tk in NEVER_W) return -1L
+            if (tk in NOW_W) return 0L
+        }
+        for (i in 1 until tokens.size) {
+            val u = unitMs(tokens[i]) ?: continue
+            val n = tokens[i - 1].toIntOrNull() ?: NUM_WORDS[tokens[i - 1]] ?: continue
+            val ms = n.toLong() * u
+            if (ms in 1L..86400000L) return ms
         }
         return null
     }
 
-    if (isSyncRequest(t, raw)) {
-        if (!drive.isConnected()) {
-            return r("Drive नहीं जुड़ा। Settings में CONNECT GOOGLE DRIVE दबाएँ।",
-                "Drive is not connected. Open Settings and press CONNECT GOOGLE DRIVE.")
-        }
-        drive.requestSync(force = true, manual = true)
-        return r("Drive सिंक शुरू हो गया, नतीजा नीचे दिखेगा।",
-            "Drive sync started, the result will appear below.")
-    }
-    if (tokens.any { it in listOf("संवेदनशील", "सेंसिटिव", "sensitive") } && tokens.any { it in DEL_W }) {
-        val n = memory.historySnapshot().count { isSensitiveEntry(it) }
-        if (n == 0) return r("कोई संवेदनशील बातचीत नहीं मिली।", "No sensitive conversations found.")
-        pendingConfirm = "del_sensitive"
-        return r(
-            "⚠️ $n संवेदनशील बातचीत मिटेंगी (PAN, फ़ोन, आधार, ईमेल, खाता नंबर वाली), Drive से भी हटेंगी। पक्का मिटाना है तो बोलें: हाँ मिटाओ।",
-            "⚠️ $n sensitive conversations will be deleted, also from Drive. To confirm, say: yes delete."
+    private fun isSyncRequest(t: String, raw: String): Boolean {
+        if (raw.contains("सिंक") || raw.contains("ड्राइव") || raw.contains("बैकअप")) return true
+        val tokens = t.split(Regex("[\\s,.।!?\"“”']+")).filter { it.isNotEmpty() }
+        return tokens.any { it in SYNC_W } && (
+            t.contains("sync") || t.contains("सिंक") || t.contains("drive") || t.contains("ड्राइव") ||
+            t.contains("backup") || t.contains("बैकअप") || t.contains("upload") || t.contains("अपलोड")
         )
     }
-    if (tokens.any { it in HIST_W } && tokens.any { it in DEL_W }) {
-        val n = memory.historyCount()
-        if (n == 0) return r("हिस्ट्री पहले से ख़ाली है।", "History is already empty.")
-        pendingConfirm = "del_history"
-        return r(
-            "⚠️ $n बातचीत मिटेंगी और Drive से भी हट जाएँगी। पक्का मिटाना है तो बोलें: हाँ मिटाओ। कुछ और बोलेंगे तो कुछ नहीं मिटेगा।",
-            "⚠️ $n conversations will be deleted, also from Drive. To confirm, say: yes delete. Anything else cancels."
-        )
+
+    private var pendingConfirm: String? = null
+
+    private fun isSensitiveEntry(e: HistEntry): Boolean {
+        val all = e.q + " " + e.a
+        return PrivacyFirewall.mask(all) != all ||
+            Regex("\\[(PAN|PHONE|AADHAAR|EMAIL|ACCOUNT)\\]").containsMatchIn(all)
     }
-    if (tokens.any { it in GUEST_W } && tokens.any { it in MODE_W }) {
-        enterGuest()
-        return r("गेस्ट मोड चालू। वापस जाने के लिए HOST दबाएँ।", "Guest mode on. Tap HOST to return.")
-    }
-    if (t.contains("dark mode") || t.contains("डार्क मोड") || t.contains("dark theme")) {
-        setMode(0)
-        return r("डार्क मोड चालू।", "Dark mode on.")
-    }
-    if (t.contains("light mode") || t.contains("लाइट मोड") || t.contains("light theme")) {
-        setMode(1)
-        return r("लाइट मोड चालू।", "Light mode on.")
-    }
-    if (tokens.any { it == "lock" || it == "लॉक" }) {
-        val ms = parseLock(tokens)
-        if (ms != null) {
-            if (ms < 0L) {
-                return r("लॉक बंद करने के लिए Settings इस्तेमाल करें।", "To turn the lock off, please use Settings.")
+
+    private fun localCommand(raw: String): String? {
+        val t = normalize(raw).trim()
+        val hi = raw.any { it in '\u0900'..'\u097F' }
+        fun r(h: String, e: String): String = if (hi) h else e
+
+        val pc = pendingConfirm
+        if (pc != null) {
+            pendingConfirm = null
+            val tt = t.replace(Regex("[,.।!?\"“”']"), "").trim()
+            val saysYes = listOf("हाँ", "हां", "haan", "yes", "जी").any { tt.startsWith(it) }
+            val saysDel = listOf("मिटा", "हटा", "डिलीट", "डिलिट", "रिमूव", "delete", "mita", "hata", "remove").any { tt.contains(it) }
+            val yes = saysYes && saysDel
+            if (pc == "del_history") {
+                if (yes) {
+                    val before = memory.historyCount()
+                    memory.deleteAllHistory()
+                    clearChat()
+                    drive.requestSync(force = true, manual = true)
+                    val left = memory.historyCount()
+                    return r(
+                        "✓ $before बातचीत फ़ोन से मिटा दी गईं (अब $left बची हैं)। Drive अपडेट हो रहा है, उसकी पुष्टि नीचे आएगी।",
+                        "✓ $before conversations deleted from the phone ($left left). Drive is updating, confirmation will follow below."
+                    )
+                }
+                return r("ठीक है, कुछ नहीं मिटाया।", "Okay, nothing was deleted.")
             }
-            setLock(ms)
-            return r("ऑटो-लॉक: " + lockLabel(ms), "Auto-lock set to " + lockLabel(ms))
-        }
-    }
-    return null
-}
-private fun extractActions(reply: String): Pair<String, List<JSONObject>> {
-    val acts = ArrayList<JSONObject>()
-    val cleaned = ACTION_RE.replace(reply) { m ->
-        try {
-            acts.add(JSONObject(m.groupValues[1]))
-        } catch (e: Exception) {
-        }
-        ""
-    }
-    return Pair(cleaned.trim(), acts)
-}
-
-private fun startSafe(i: Intent): Boolean {
-    return try {
-        startActivity(i)
-        true
-    } catch (e: Exception) {
-        toast("यह काम इस फ़ोन पर नहीं हो पाया")
-        false
-    }
-}
-
-private fun armSkip() {
-    skipNextLock = true
-    window.decorView.postDelayed({ skipNextLock = false }, 3000)
-}
-
-private fun runAction(o: JSONObject) {
-    when (o.optString("a")) {
-        "alarm" -> setAlarm(o.optInt("h", -1), o.optInt("m", 0), o.optString("label", "VICKY"))
-        "timer" -> setTimer(o.optInt("sec", 0), o.optString("label", "VICKY"))
-        "reminder" -> setReminder(o.optString("title", "Reminder"), o.optString("iso", ""))
-        "youtube" -> openYoutube(o.optString("q", ""), o.optBoolean("play", true))
-        "open_app" -> {
-            if (!openApp(o.optString("name", ""))) toast("ऐप नहीं मिला: " + o.optString("name", ""))
-        }
-        "call" -> startSafe(Intent(Intent.ACTION_DIAL, Uri.parse("tel:" + Uri.encode(o.optString("number", "")))))
-        "maps" -> startSafe(Intent(Intent.ACTION_VIEW, Uri.parse("geo:0,0?q=" + Uri.encode(o.optString("q", "")))))
-        "web" -> startSafe(Intent(Intent.ACTION_VIEW, Uri.parse("https://www.google.com/search?q=" + Uri.encode(o.optString("q", "")))))
-        "guest" -> {
-            if (!guest) enterGuest()
-        }
-        "dark" -> setMode(if (o.optBoolean("on", true)) 0 else 1)
-        "lock" -> {
-            val s = o.optLong("sec", 60L)
-            if (s in 0L..86400L) setLock(s * 1000L)
-        }
-        "remember" -> {
-            memory.addNote(o.optString("text", ""))
-            drive.scheduleSync()
-        }
-        "sync" -> {
-            if (drive.isConnected()) {
-                drive.requestSync(force = true, manual = true)
-                addMsg(false, "⏳ Drive sync शुरू…")
-            } else {
-                addMsg(false, "Drive नहीं जुड़ा। Settings → CONNECT GOOGLE DRIVE दबाएँ।")
+            if (pc == "del_sensitive") {
+                if (yes) {
+                    var c = 0
+                    for (e in memory.historySnapshot()) {
+                        if (isSensitiveEntry(e)) {
+                            memory.deleteHistory(e.ts)
+                            c++
+                        }
+                    }
+                    clearChat()
+                    drive.requestSync(force = true, manual = true)
+                    return r(
+                        "✓ $c संवेदनशील बातचीत फ़ोन से मिटा दी गईं। Drive अपडेट हो रहा है, उसकी पुष्टि नीचे आएगी।",
+                        "✓ $c sensitive conversations deleted from the phone. Drive is updating, confirmation will follow below."
+                    )
+                }
+                return r("ठीक है, कुछ नहीं मिटाया।", "Okay, nothing was deleted.")
             }
         }
-    }
-}
 
-private fun setAlarm(h: Int, m: Int, label: String) {
-    if (h < 0 || h > 23 || m < 0 || m > 59) {
-        toast("अलार्म का समय समझ नहीं आया")
-        return
-    }
-    val i = Intent(AlarmClock.ACTION_SET_ALARM)
-    i.putExtra(AlarmClock.EXTRA_HOUR, h)
-    i.putExtra(AlarmClock.EXTRA_MINUTES, m)
-    i.putExtra(AlarmClock.EXTRA_MESSAGE, label)
-    i.putExtra(AlarmClock.EXTRA_SKIP_UI, true)
-    armSkip()
-    if (startSafe(i)) toast("⏰ " + String.format(Locale.US, "%02d:%02d", h, m) + " — " + label)
-}
-
-private fun setTimer(sec: Int, label: String) {
-    if (sec <= 0) {
-        toast("टाइमर का समय समझ नहीं आया")
-        return
-    }
-    val i = Intent(AlarmClock.ACTION_SET_TIMER)
-    i.putExtra(AlarmClock.EXTRA_LENGTH, sec)
-    i.putExtra(AlarmClock.EXTRA_MESSAGE, label)
-    i.putExtra(AlarmClock.EXTRA_SKIP_UI, true)
-    armSkip()
-    if (startSafe(i)) toast("⏳ " + (sec / 60) + " min " + (sec % 60) + " sec — " + label)
-}
-
-private fun setReminder(title: String, iso: String) {
-    val f = SimpleDateFormat("yyyy-MM-dd'T'HH:mm", Locale.US)
-    val d = try {
-        f.parse(iso)
-    } catch (e: Exception) {
-        null
-    }
-    if (d == null) {
-        toast("रिमाइंडर का समय समझ नहीं आया")
-        return
-    }
-    val diff = d.time - System.currentTimeMillis()
-    if (diff <= 0L) {
-        toast("यह समय बीत चुका है")
-        return
-    }
-    if (diff < 23L * 3600000L) {
-        val cal = Calendar.getInstance()
-        cal.time = d
-        setAlarm(cal.get(Calendar.HOUR_OF_DAY), cal.get(Calendar.MINUTE), title)
-    } else {
-        val i = Intent(Intent.ACTION_INSERT)
-        i.data = CalendarContract.Events.CONTENT_URI
-        i.putExtra(CalendarContract.Events.TITLE, title)
-        i.putExtra(CalendarContract.EXTRA_EVENT_BEGIN_TIME, d.time)
-        i.putExtra(CalendarContract.EXTRA_EVENT_END_TIME, d.time + 1800000L)
-        startSafe(i)
-    }
-}
-
-private fun openYoutube(q: String, play: Boolean) {
-    if (q.isBlank()) {
-        openApp("youtube")
-        return
-    }
-    val yt = loadYtKey()
-    if (play && yt != null) {
-        Thread {
-            val id = try {
-                ytFirstVideo(yt, q)
-            } catch (e: Exception) {
-                null
-            }
-            runOnUiThread {
-                if (id != null && id.isNotEmpty()) {
-                    startSafe(Intent(Intent.ACTION_VIEW, Uri.parse("https://www.youtube.com/watch?v=" + id)))
-                } else {
-                    ytSearch(q)
+        if (!guest) {
+            val starts = listOf("remember that ", "remember ", "याद रखो कि ", "याद रखो ", "yaad rakho ")
+            for (p in starts) {
+                if (t.startsWith(p) && t.length > p.length + 2) {
+                    memory.addNote(raw.trim().substring(p.length).trim())
+                    drive.scheduleSync()
+                    return r("ठीक है, याद रख लिया।", "Noted. I will remember that.")
                 }
             }
-        }.start()
-    } else {
-        ytSearch(q)
+            val ends = listOf(
+                "याद रखो", "याद रखना", "याद रखिए", "याद कर लो", "सुरक्षित कर लो", "सुरक्षित रखो",
+                "सेव कर लो", "सेव कर दो", "नोट कर लो", "yaad rakho", "yaad rakhna", "save kar lo",
+                "note kar lo", "remember this", "save this", "note this"
+            )
+            for (p in ends) {
+                if (t.endsWith(p) && t.length > p.length + 4) {
+                    memory.addNote(raw.trim().substring(0, raw.trim().length - p.length).trim().trimEnd('।', '.', ',', ' '))
+                    drive.scheduleSync()
+                    return r("ठीक है, याद रख लिया।", "Noted. I will remember that.")
+                }
+            }
+        }
+
+        val tokens = t.split(Regex("[\\s,.।!?\"“”']+")).filter { it.isNotEmpty() }
+        if (tokens.isEmpty() || tokens.size > 10) return null
+
+        if (isTimeQuery(t)) {
+            val now = Date()
+            val loc = if (hi) Locale("hi", "IN") else Locale.ENGLISH
+            val dateS = SimpleDateFormat("EEEE, d MMMM yyyy", loc).format(now)
+            val timeS = SimpleDateFormat("h:mm a", loc).format(now)
+            return r("अभी समय " + timeS + " है। आज " + dateS + " है।", "It is " + timeS + ", " + dateS + ".")
+        }
+
+        if (!guest) {
+            val numberKw = setOf("नंबर", "नम्बर", "number", "फ़ोन", "phone", "संपर्क", "contact")
+            if (tokens.any { it in numberKw } && tokens.size <= 8) {
+                val stop = setOf(
+                    "का", "की", "के", "को", "कि", "निकालो", "निकाल", "निकालकर", "दो", "दे", "बताओ", "बता", "बतादो",
+                    "नंबर", "नम्बर", "number", "संपर्क", "contact", "फ़ोन", "phone",
+                    "ka", "ki", "ke", "ko", "nikalo", "nikal", "nikalkar", "do", "de", "batao", "bata", "batado",
+                    "get", "find", "show", "dikhao", "dikha", "करो", "कर", "karo", "kar",
+                    "what", "is", "the", "of", "मुझे", "mujhe", "me", "and", "or", "please", "कृपया"
+                )
+                val nameTokens = tokens.filter { it !in stop && it.length >= 2 }
+                if (nameTokens.isNotEmpty() && nameTokens.size <= 4) {
+                    val nameStr = nameTokens.joinToString(" ")
+                    val digitsOnly = nameStr.replace(Regex("[\\s\\-+()]"), "").matches(Regex("\\d+"))
+                    if (!digitsOnly) return findNumber(nameStr)
+                }
+            }
+        }
+
+        if (guest) {
+            if (tokens.any { it in MAIN_W } && tokens.any { it in MODE_W }) {
+                authenticate(REQ_HOST)
+                return r("मुख्य मोड के लिए PIN/फ़िंगरप्रिंट लगाइए।", "Please verify with PIN or fingerprint for main mode.")
+            }
+            return null
+        }
+
+        if (isSyncRequest(t, raw)) {
+            if (!drive.isConnected()) {
+                return r("Drive नहीं जुड़ा। Settings में CONNECT GOOGLE DRIVE दबाएँ।",
+                    "Drive is not connected. Open Settings and press CONNECT GOOGLE DRIVE.")
+            }
+            drive.requestSync(force = true, manual = true)
+            return r("Drive सिंक शुरू हो गया, नतीजा नीचे दिखेगा।",
+                "Drive sync started, the result will appear below.")
+        }
+
+        if (tokens.any { it in listOf("संवेदनशील", "सेंसिटिव", "sensitive") } && tokens.any { it in DEL_W }) {
+            val n = memory.historySnapshot().count { isSensitiveEntry(it) }
+            if (n == 0) return r("कोई संवेदनशील बातचीत नहीं मिली।", "No sensitive conversations found.")
+            pendingConfirm = "del_sensitive"
+            return r(
+                "⚠️ $n संवेदनशील बातचीत मिटेंगी (PAN, फ़ोन, आधार, ईमेल, खाता नंबर वाली), Drive से भी हटेंगी। पक्का मिटाना है तो बोलें: हाँ मिटाओ।",
+                "⚠️ $n sensitive conversations will be deleted, also from Drive. To confirm, say: yes delete."
+            )
+        }
+        if (tokens.any { it in HIST_W } && tokens.any { it in DEL_W }) {
+            val n = memory.historyCount()
+            if (n == 0) return r("हिस्ट्री पहले से ख़ाली है।", "History is already empty.")
+            pendingConfirm = "del_history"
+            return r(
+                "⚠️ $n बातचीत मिटेंगी और Drive से भी हट जाएँगी। पक्का मिटाना है तो बोलें: हाँ मिटाओ। कुछ और बोलेंगे तो कुछ नहीं मिटेगा।",
+                "⚠️ $n conversations will be deleted, also from Drive. To confirm, say: yes delete. Anything else cancels."
+            )
+        }
+        if (tokens.any { it in GUEST_W } && tokens.any { it in MODE_W }) {
+            enterGuest()
+            return r("गेस्ट मोड चालू। वापस जाने के लिए HOST दबाएँ।", "Guest mode on. Tap HOST to return.")
+        }
+        if (t.contains("dark mode") || t.contains("डार्क मोड") || t.contains("dark theme")) {
+            setMode(0)
+            return r("डार्क मोड चालू।", "Dark mode on.")
+        }
+        if (t.contains("light mode") || t.contains("लाइट मोड") || t.contains("light theme")) {
+            setMode(1)
+            return r("लाइट मोड चालू।", "Light mode on.")
+        }
+        if (tokens.any { it == "lock" || it == "लॉक" }) {
+            val ms = parseLock(tokens)
+            if (ms != null) {
+                if (ms < 0L) {
+                    return r("लॉक बंद करने के लिए Settings इस्तेमाल करें।", "To turn the lock off, please use Settings.")
+                }
+                setLock(ms)
+                return r("ऑटो-लॉक: " + lockLabel(ms), "Auto-lock set to " + lockLabel(ms))
+            }
+        }
+        return null
     }
-}
 
-private fun ytSearch(q: String) {
-    val i = Intent(Intent.ACTION_SEARCH)
-    i.setPackage("com.google.android.youtube")
-    i.putExtra("query", q)
-    try {
-        startActivity(i)
-    } catch (e: Exception) {
-        startSafe(Intent(Intent.ACTION_VIEW, Uri.parse("https://www.youtube.com/results?search_query=" + Uri.encode(q))))
+    private fun extractActions(reply: String): Pair<String, List<JSONObject>> {
+        val acts = ArrayList<JSONObject>()
+        val cleaned = ACTION_RE.replace(reply) { m ->
+            try {
+                acts.add(JSONObject(m.groupValues[1]))
+            } catch (e: Exception) {
+            }
+            ""
+        }
+        return Pair(cleaned.trim(), acts)
     }
-}
 
-private fun ytFirstVideo(key: String, q: String): String? {
-    val url = "https://www.googleapis.com/youtube/v3/search?part=snippet&type=video&maxResults=1&regionCode=IN&q=" +
-        Uri.encode(q) + "&key=" + Uri.encode(key)
-    val items = JSONObject(httpRequest("GET", url, emptyMap(), null)).optJSONArray("items") ?: return null
-    if (items.length() == 0) return null
-    return items.getJSONObject(0).getJSONObject("id").optString("videoId")
-}
+    private fun extractWidgets(reply: String): Pair<String, List<JSONObject>> {
+        val ws = ArrayList<JSONObject>()
+        val cleaned = WIDGET_RE.replace(reply) { m ->
+            try { ws.add(JSONObject(m.groupValues[1])) } catch (e: Exception) { }
+            ""
+        }
+        return Pair(cleaned.trim(), ws)
+    }
 
-private fun openApp(name: String): Boolean {
-    val n = name.trim().lowercase(Locale.ROOT)
-    if (n.isEmpty()) return false
-    val pm = packageManager
-    val main = Intent(Intent.ACTION_MAIN)
-    main.addCategory(Intent.CATEGORY_LAUNCHER)
-    for (ri in pm.queryIntentActivities(main, 0)) {
-        val lab = ri.loadLabel(pm).toString().lowercase(Locale.ROOT)
-        if (lab == n || lab.contains(n) || (lab.length >= 3 && n.contains(lab))) {
-            val li = pm.getLaunchIntentForPackage(ri.activityInfo.packageName)
-            if (li != null) return startSafe(li)
+    private fun addWidget(spec: JSONObject) {
+        val mp = ViewGroup.LayoutParams.MATCH_PARENT
+        val wc = ViewGroup.LayoutParams.WRAP_CONTENT
+        val card = LinearLayout(this)
+        card.orientation = LinearLayout.VERTICAL
+        card.background = box(Pal.card, Pal.border, 16)
+        card.setPadding(dp(14), dp(12), dp(14), dp(12))
+        val title = spec.optString("title", "")
+        if (title.isNotEmpty()) {
+            card.addView(label(title, 13f, Pal.accent, true),
+                LinearLayout.LayoutParams(wc, wc).apply { bottomMargin = dp(8) })
+        }
+        when (spec.optString("type", "")) {
+            "checklist" -> {
+                val items = spec.optJSONArray("items") ?: JSONArray()
+                for (i in 0 until items.length()) {
+                    val item = items.optString(i, "").trim()
+                    if (item.isEmpty()) continue
+                    val row = LinearLayout(this)
+                    row.orientation = LinearLayout.HORIZONTAL
+                    row.gravity = Gravity.TOP
+                    row.addView(label("☐", 16f, Pal.accent, true),
+                        LinearLayout.LayoutParams(wc, wc).apply { rightMargin = dp(8) })
+                    row.addView(label(item, 14f, Pal.text, false),
+                        LinearLayout.LayoutParams(0, wc, 1f))
+                    card.addView(row, LinearLayout.LayoutParams(mp, wc).apply { topMargin = dp(6) })
+                }
+            }
+            "budget" -> {
+                val rows = spec.optJSONArray("rows") ?: JSONArray()
+                var computed = 0L
+                for (i in 0 until rows.length()) {
+                    val r = rows.optJSONArray(i) ?: continue
+                    val lbl = r.optString(0, "")
+                    val amt = r.optLong(1, 0L)
+                    computed += amt
+                    val row = LinearLayout(this)
+                    row.orientation = LinearLayout.HORIZONTAL
+                    row.addView(label(lbl, 14f, Pal.text, false),
+                        LinearLayout.LayoutParams(0, wc, 1f))
+                    row.addView(label("₹" + String.format(Locale.US, "%,d", amt), 14f, Pal.text, true))
+                    card.addView(row, LinearLayout.LayoutParams(mp, wc).apply { topMargin = dp(6) })
+                }
+                if (rows.length() > 0) {
+                    card.addView(label("────────────", 10f, Pal.dim, false),
+                        LinearLayout.LayoutParams(mp, wc).apply { topMargin = dp(6) })
+                }
+                val total = spec.optLong("total", computed)
+                val row = LinearLayout(this)
+                row.orientation = LinearLayout.HORIZONTAL
+                row.addView(label("कुल", 14f, Pal.gold, true),
+                    LinearLayout.LayoutParams(0, wc, 1f))
+                row.addView(label("₹" + String.format(Locale.US, "%,d", total), 14f, Pal.gold, true))
+                card.addView(row, LinearLayout.LayoutParams(mp, wc).apply { topMargin = dp(6) })
+            }
+        }
+        chatBox.addView(card, LinearLayout.LayoutParams(mp, wc).apply { topMargin = dp(6) })
+        scroll.post { scroll.fullScroll(View.FOCUS_DOWN) }
+    }
+
+    private fun findNumber(name: String): String {
+        val notes = memory.notesSnapshot()
+        val found = notes.filter { it.contains(name, ignoreCase = true) }
+        if (found.isNotEmpty()) return found.take(5).joinToString("\n")
+        if (checkSelfPermission(Manifest.permission.READ_CONTACTS) != PackageManager.PERMISSION_GRANTED) {
+            pendingContactName = name
+            skipNextLock = true
+            requestPermissions(arrayOf(Manifest.permission.READ_CONTACTS), REQ_CONTACTS)
+            return "संपर्क की अनुमति दे रहा हूँ। अनुमति मिलने पर खुद नंबर बता दूँगा।"
+        }
+        return doContactLookup(name)
+    }
+
+    private fun doContactLookup(name: String): String {
+        val uri = ContactsContract.CommonDataKinds.Phone.CONTENT_URI
+        val proj = arrayOf(
+            ContactsContract.CommonDataKinds.Phone.DISPLAY_NAME,
+            ContactsContract.CommonDataKinds.Phone.NUMBER
+        )
+        val sel = "${ContactsContract.CommonDataKinds.Phone.DISPLAY_NAME} LIKE ?"
+        val args = arrayOf("%$name%")
+        val results = ArrayList<Pair<String, String>>()
+        try {
+            contentResolver.query(uri, proj, sel, args, null)?.use { c ->
+                while (c.moveToNext()) {
+                    val n = c.getString(0) ?: ""
+                    val p = c.getString(1) ?: ""
+                    if (p.isNotBlank()) results.add(Pair(n, p))
+                }
+            }
+        } catch (e: Exception) { }
+        if (results.isEmpty()) return "संपर्क में '$name' नहीं मिला।"
+        if (results.size == 1) {
+            val (n, p) = results[0]
+            return "$n का नंबर $p"
+        }
+        val sb = StringBuilder()
+        sb.append("$name के ${results.size} नंबर मिले:\n")
+        for ((n, p) in results.take(5)) sb.append("• $n — $p\n")
+        return sb.toString().trim()
+    }
+
+    private fun startSafe(i: Intent): Boolean {
+        return try {
+            startActivity(i)
+            true
+        } catch (e: Exception) {
+            toast("यह काम इस फ़ोन पर नहीं हो पाया")
+            false
         }
     }
-    return false
-}
+
+    private fun armSkip() {
+        skipNextLock = true
+        window.decorView.postDelayed({ skipNextLock = false }, 3000)
+    }
+
+    private fun runAction(o: JSONObject) {
+        when (o.optString("a")) {
+            "alarm" -> setAlarm(o.optInt("h", -1), o.optInt("m", 0), o.optString("label", "VICKY"))
+            "timer" -> setTimer(o.optInt("sec", 0), o.optString("label", "VICKY"))
+            "reminder" -> setReminder(o.optString("title", "Reminder"), o.optString("iso", ""))
+            "youtube" -> openYoutube(o.optString("q", ""), o.optBoolean("play", true))
+            "open_app" -> {
+                if (!openApp(o.optString("name", ""))) toast("ऐप नहीं मिला: " + o.optString("name", ""))
+            }
+            "call" -> startSafe(Intent(Intent.ACTION_DIAL, Uri.parse("tel:" + Uri.encode(o.optString("number", "")))))
+            "maps" -> startSafe(Intent(Intent.ACTION_VIEW, Uri.parse("geo:0,0?q=" + Uri.encode(o.optString("q", "")))))
+            "web" -> startSafe(Intent(Intent.ACTION_VIEW, Uri.parse("https://www.google.com/search?q=" + Uri.encode(o.optString("q", "")))))
+            "guest" -> {
+                if (!guest) enterGuest()
+            }
+            "dark" -> setMode(if (o.optBoolean("on", true)) 0 else 1)
+            "lock" -> {
+                val s = o.optLong("sec", 60L)
+                if (s in 0L..86400L) setLock(s * 1000L)
+            }
+            "remember" -> {
+                memory.addNote(o.optString("text", ""))
+                drive.scheduleSync()
+            }
+            "sync" -> {
+                if (drive.isConnected()) {
+                    drive.requestSync(force = true, manual = true)
+                    addMsg(false, "⏳ Drive sync शुरू…")
+                } else {
+                    addMsg(false, "Drive नहीं जुड़ा। Settings → CONNECT GOOGLE DRIVE दबाएँ।")
+                }
+            }
+            "email_draft" -> {
+                val to = o.optString("to", "")
+                val subject = o.optString("subject", "")
+                val body = o.optString("body", "")
+                val i = Intent(Intent.ACTION_SENDTO)
+                i.data = Uri.parse("mailto:")
+                if (to.isNotEmpty()) i.putExtra(Intent.EXTRA_EMAIL, arrayOf(to))
+                if (subject.isNotEmpty()) i.putExtra(Intent.EXTRA_SUBJECT, subject)
+                if (body.isNotEmpty()) i.putExtra(Intent.EXTRA_TEXT, body)
+                if (!startSafe(i)) toast("कोई email ऐप नहीं मिला")
+            }
+            "whatsapp" -> {
+                val num = o.optString("number", "").replace(Regex("[^0-9]"), "")
+                val text = o.optString("text", "")
+                val url = if (num.isNotEmpty()) "https://wa.me/$num?text=" + Uri.encode(text)
+                          else "https://wa.me/?text=" + Uri.encode(text)
+                val pkgs = listOf("com.whatsapp", "com.whatsapp.w4b")
+                var opened = false
+                for (pkg in pkgs) {
+                    try {
+                        val i = Intent(Intent.ACTION_VIEW, Uri.parse(url))
+                        i.setPackage(pkg)
+                        startActivity(i)
+                        opened = true
+                        break
+                    } catch (e: Exception) { }
+                }
+                if (!opened) {
+                    if (!startSafe(Intent(Intent.ACTION_VIEW, Uri.parse(url)))) {
+                        toast("WhatsApp नहीं मिला")
+                    }
+                }
+            }
+            "contact" -> {
+                val nm = o.optString("name", "").trim()
+                if (nm.isNotEmpty()) {
+                    val res = findNumber(nm)
+                    addMsg(false, res)
+                    speak(res)
+                }
+            }
+        }
+    }
+
+    private fun setAlarm(h: Int, m: Int, label: String) {
+        if (h < 0 || h > 23 || m < 0 || m > 59) {
+            toast("अलार्म का समय समझ नहीं आया")
+            return
+        }
+        val i = Intent(AlarmClock.ACTION_SET_ALARM)
+        i.putExtra(AlarmClock.EXTRA_HOUR, h)
+        i.putExtra(AlarmClock.EXTRA_MINUTES, m)
+        i.putExtra(AlarmClock.EXTRA_MESSAGE, label)
+        i.putExtra(AlarmClock.EXTRA_SKIP_UI, true)
+        armSkip()
+        if (startSafe(i)) toast("⏰ " + String.format(Locale.US, "%02d:%02d", h, m) + " — " + label)
+    }
+
+    private fun setTimer(sec: Int, label: String) {
+        if (sec <= 0) {
+            toast("टाइमर का समय समझ नहीं आया")
+            return
+        }
+        val i = Intent(AlarmClock.ACTION_SET_TIMER)
+        i.putExtra(AlarmClock.EXTRA_LENGTH, sec)
+        i.putExtra(AlarmClock.EXTRA_MESSAGE, label)
+        i.putExtra(AlarmClock.EXTRA_SKIP_UI, true)
+        armSkip()
+        if (startSafe(i)) toast("⏳ " + (sec / 60) + " min " + (sec % 60) + " sec — " + label)
+    }
+
+    private fun setReminder(title: String, iso: String) {
+        val f = SimpleDateFormat("yyyy-MM-dd'T'HH:mm", Locale.US)
+        val d = try {
+            f.parse(iso)
+        } catch (e: Exception) {
+            null
+        }
+        if (d == null) {
+            toast("रिमाइंडर का समय समझ नहीं आया")
+            return
+        }
+        val diff = d.time - System.currentTimeMillis()
+        if (diff <= 0L) {
+            toast("यह समय बीत चुका है")
+            return
+        }
+        if (diff < 23L * 3600000L) {
+            val cal = Calendar.getInstance()
+            cal.time = d
+            setAlarm(cal.get(Calendar.HOUR_OF_DAY), cal.get(Calendar.MINUTE), title)
+        } else {
+            val i = Intent(Intent.ACTION_INSERT)
+            i.data = CalendarContract.Events.CONTENT_URI
+            i.putExtra(CalendarContract.Events.TITLE, title)
+            i.putExtra(CalendarContract.EXTRA_EVENT_BEGIN_TIME, d.time)
+            i.putExtra(CalendarContract.EXTRA_EVENT_END_TIME, d.time + 1800000L)
+            startSafe(i)
+        }
+    }
+
+    private fun openYoutube(q: String, play: Boolean) {
+        if (q.isBlank()) {
+            openApp("youtube")
+            return
+        }
+        val yt = loadYtKey()
+        if (play && yt != null) {
+            Thread {
+                val id = try {
+                    ytFirstVideo(yt, q)
+                } catch (e: Exception) {
+                    null
+                }
+                runOnUiThread {
+                    if (id != null && id.isNotEmpty()) {
+                        startSafe(Intent(Intent.ACTION_VIEW, Uri.parse("https://www.youtube.com/watch?v=" + id)))
+                    } else {
+                        ytSearch(q)
+                    }
+                }
+            }.start()
+        } else {
+            ytSearch(q)
+        }
+    }
+
+    private fun ytSearch(q: String) {
+        val i = Intent(Intent.ACTION_SEARCH)
+        i.setPackage("com.google.android.youtube")
+        i.putExtra("query", q)
+        try {
+            startActivity(i)
+        } catch (e: Exception) {
+            startSafe(Intent(Intent.ACTION_VIEW, Uri.parse("https://www.youtube.com/results?search_query=" + Uri.encode(q))))
+        }
+    }
+
+    private fun ytFirstVideo(key: String, q: String): String? {
+        val url = "https://www.googleapis.com/youtube/v3/search?part=snippet&type=video&maxResults=1&regionCode=IN&q=" +
+            Uri.encode(q) + "&key=" + Uri.encode(key)
+        val items = JSONObject(httpRequest("GET", url, emptyMap(), null)).optJSONArray("items") ?: return null
+        if (items.length() == 0) return null
+        return items.getJSONObject(0).getJSONObject("id").optString("videoId")
+    }
+
+    private fun openApp(name: String): Boolean {
+        val n = name.trim().lowercase(Locale.ROOT)
+        if (n.isEmpty()) return false
+        val pm = packageManager
+        val main = Intent(Intent.ACTION_MAIN)
+        main.addCategory(Intent.CATEGORY_LAUNCHER)
+        for (ri in pm.queryIntentActivities(main, 0)) {
+            val lab = ri.loadLabel(pm).toString().lowercase(Locale.ROOT)
+            if (lab == n || lab.contains(n) || (lab.length >= 3 && n.contains(lab))) {
+                val li = pm.getLaunchIntentForPackage(ri.activityInfo.packageName)
+                if (li != null) return startSafe(li)
+            }
+        }
+        return false
+    }
+
     private val recListener = object : RecognitionListener {
         override fun onReadyForSpeech(params: Bundle?) {}
         override fun onBeginningOfSpeech() {}
@@ -2111,9 +2304,9 @@ private fun openApp(name: String): Boolean {
         }
         override fun onEvent(eventType: Int, params: Bundle?) {}
     }
+
     private fun restartListeningSoon() {
         if (!prefs.getBoolean("conv", false)) return
-        // 🔋 Continuous voice 3 मिनट idle पर अपने आप बंद
         if (System.currentTimeMillis() - lastVoiceAt > 3 * 60 * 1000L) {
             prefs.edit().putBoolean("conv", false).apply()
             toast("Continuous voice 3 मिनट idle रहने पर बंद हो गया")
@@ -2165,6 +2358,19 @@ private fun openApp(name: String): Boolean {
                 toggleVoice()
             } else {
                 toast("Mic की अनुमति चाहिए")
+            }
+        } else if (requestCode == REQ_CONTACTS) {
+            if (grantResults.isNotEmpty() && grantResults[0] == PackageManager.PERMISSION_GRANTED) {
+                val n = pendingContactName
+                pendingContactName = null
+                if (n != null) {
+                    val result = doContactLookup(n)
+                    addMsg(false, result)
+                    speak(result)
+                }
+            } else {
+                pendingContactName = null
+                toast("संपर्क की अनुमति नहीं दी गई")
             }
         }
     }
@@ -2343,28 +2549,19 @@ private fun openApp(name: String): Boolean {
         }
         val totalFrames = pcm.size / 2
         var guard = 0
-        // 🔋 200 × 50ms = 10 सेकंड (पहले 30s) — बफर खाली होने पर तेज़ी से छोड़ें
         val audioMs = (pcm.size.toLong() * 1000L / (2L * rate)).toInt()
-val maxGuard = (audioMs / 50) + 100
-while (token == speakToken && track.playbackHeadPosition < totalFrames && guard < maxGuard) {
+        val maxGuard = (audioMs / 50) + 100
+        while (token == speakToken && track.playbackHeadPosition < totalFrames && guard < maxGuard) {
             Thread.sleep(50)
             guard++
         }
-        try {
-            track.pause()
-        } catch (e: Exception) {
-        }
-        try {
-            track.flush()
-        } catch (e: Exception) {
-        }
-        try {
-            track.stop()
-        } catch (e: Exception) {
-        }
+        try { track.pause() } catch (e: Exception) {}
+        try { track.flush() } catch (e: Exception) {}
+        try { track.stop() } catch (e: Exception) {}
         track.release()
         if (audioTrack === track) audioTrack = null
     }
+
     private fun friendly(e: Exception): String {
         if (e is ApiError) {
             val m = try {
