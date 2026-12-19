@@ -2360,7 +2360,7 @@ while (token == speakToken && track.playbackHeadPosition < totalFrames && guard 
             step.put("type", if (m.first) "user_input" else "model_output")
             step.put(
                 "content",
-                JSONArray().put(JSONObject().put("type", "text").put("text", m.second))
+                JSONArray().put(JSONObject().put("type", "text").put("text", PrivacyFirewall.mask(m.second)))
             )
             reqSteps.put(step)
         }
