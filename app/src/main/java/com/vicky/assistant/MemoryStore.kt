@@ -91,7 +91,7 @@ class MemoryStore(private val prefs: SharedPreferences) {
 
     fun addHistory(ts: Long, q: String, a: String) {
         synchronized(lock) {
-            hist.add(HistEntry(ts, q, a))
+            hist.add(HistEntry(ts, PrivacyFirewall.mask(q), PrivacyFirewall.mask(a)))
             while (hist.size > MEM_MAX_HIST) hist.removeAt(0)
             persistLocked(bump = true)
         }
