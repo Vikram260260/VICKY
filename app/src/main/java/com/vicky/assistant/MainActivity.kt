@@ -890,10 +890,11 @@ private fun buildUi(): View {
         android.app.AlertDialog.Builder(this)
             .setTitle("पूरी हिस्ट्री मिटाएँ?")
             .setMessage("$n बातचीत मिटेंगी और Drive से भी हट जाएँगी।")
-            .setPositiveButton("मिटाओ") { _, _ ->
+                        .setPositiveButton("मिटाओ") { _, _ ->
                 memory.deleteAllHistory()
-                drive.scheduleSync()
                 populateHistory()
+                drive.requestSync(force = true, manual = true)
+                toast("✓ हिस्ट्री मिटा दी। Drive की पुष्टि चैट में आएगी।")
             }
             .setNegativeButton("रद्द", null)
             .show()
