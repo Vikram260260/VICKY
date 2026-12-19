@@ -113,7 +113,8 @@ private val VOICE_STYLES = listOf(
 private val HIST_W = setOf("history", "हिस्ट्री", "इतिहास", "itihas")
 private val DEL_W = setOf(
     "delete", "clear", "remove", "erase", "wipe",
-    "मिटा", "मिटाओ", "मिटाइए", "मिटाइये", "हटा", "हटाओ", "डिलीट", "साफ", "क्लियर",
+    "मिटा", "मिटाओ", "मिटाइए", "मिटाइये", "मिटाने", "मिटादो", "हटा", "हटाओ", "हटाने", "हटादो",
+    "डिलीट", "डिलिट", "रिमूव", "रिमुव", "साफ", "क्लियर",
     "mita", "mitao", "hata", "hatao", "saaf", "saf"
 )
 private val GUEST_W = setOf("guest", "गेस्ट", "जेस्ट", "गेस्ट्स")
@@ -146,6 +147,7 @@ If the user's message starts with [VOICE], first give a short answer of 2-3 sent
 Use Google Search, when it is available, for fresh facts such as news, prices, scores or weather, and mention the source briefly.
 Never ask for or repeat the user's API key or passwords.
 DRIVE RULE: You cannot read or write Google Drive. Do not name any folder or file. Never say "synced", "uploaded", "backed up" or any equivalent. The app prints the real SYNC STATUS line itself. When the user asks to sync, save to Drive, upload or back up, output only {"a":"sync"} as an ACTION tag with one short confirmation sentence in the user's language, and let the app report the result.
+NO FALSE CLAIMS: Apart from the ACTION tags listed below, you cannot change anything on the phone or in memory. Never say or imply that you deleted, cleared, removed, saved or synced anything unless you output the matching ACTION tag. If the user asks to delete history, tell them to say "हिस्ट्री मिटाओ", and for sensitive items "संवेदनशील बातचीत मिटाओ"; the app then asks for confirmation and reports the real result.
 PHONE ACTIONS: You CAN control this phone through the app. Never say you lack permission or ability for the actions below. When the user asks for one, begin your reply with one tag per action, each on its own line, exactly in this format: [[ACTION {json}]] and then one short confirmation sentence in the user's language.
 - Alarm or reminder within the next 24 hours: {"a":"alarm","h":17,"m":30,"label":"short text"}
 - Reminder at a later date and time: {"a":"reminder","title":"short text","iso":"2026-12-25T09:00"}
@@ -174,7 +176,6 @@ private fun nowContext(): String {
     val f = SimpleDateFormat("EEEE, d MMMM yyyy, h:mm a", Locale.ENGLISH)
     return "Context (do not mention unless the user asks): the current local date and time is " + f.format(Date()) + "."
 }
-
 private fun lerpColor(a: Int, b: Int, f: Float): Int {
     val r = Color.red(a) + ((Color.red(b) - Color.red(a)) * f).toInt()
     val g = Color.green(a) + ((Color.green(b) - Color.green(a)) * f).toInt()
@@ -434,7 +435,6 @@ private class ArcView(ctx: Context) : View(ctx) {
             fill.color = Pal.alpha(hi, if (pz[i] > 0f) 255 else 90)
             canvas.drawCircle(px[i], py[i], rr * (0.011f + 0.012f * maxOf(0f, pz[i])), fill)
         }
-
         for (o in 0 until 2) {
             canvas.save()
             canvas.rotate((if (o == 0) 28f else -28f) + t * (if (o == 0) 5f else -4f), cx, cy)
@@ -738,7 +738,6 @@ class MainActivity : Activity() {
         }
         return t
     }
-
     private fun lockLabel(ms: Long): String = when {
         ms < 0L -> "Never"
         ms == 0L -> "Instant"
@@ -882,7 +881,7 @@ private fun buildUi(): View {
     hh.addView(label("HISTORY", 18f, Pal.accent, true), LinearLayout.LayoutParams(0, wc, 1f).apply { leftMargin = dp(12) })
     val clearAll = chip("CLEAR ALL")
     clearAll.setTextColor(Pal.red)
-        clearAll.setOnClickListener {
+    clearAll.setOnClickListener {
         val n = memory.historyCount()
         if (n == 0) {
             toast("हिस्ट्री पहले से ख़ाली है")
@@ -987,7 +986,6 @@ private fun populateSettings() {
     fun sec(s: String) {
         add(label(s, 11f, Pal.dim, true), 22)
     }
-
     val head = LinearLayout(this)
     head.orientation = LinearLayout.HORIZONTAL
     head.gravity = Gravity.CENTER_VERTICAL
@@ -1253,7 +1251,6 @@ private fun showNotesDialog() {
         .setNegativeButton("CANCEL", null)
         .show()
 }
-
 private fun populateHistory() {
     histBox.removeAllViews()
     val list = memory.historySnapshot()
@@ -1576,7 +1573,6 @@ private fun addBubble(text: String, isUser: Boolean): TextView {
     scroll.post { scroll.fullScroll(View.FOCUS_DOWN) }
     return bubble
 }
-
 private fun addMsg(isUser: Boolean, text: String) {
     shown.add(Pair(isUser, text))
     addBubble(text, isUser)
@@ -1748,6 +1744,12 @@ private fun isSyncRequest(t: String, raw: String): Boolean {
 
 private var pendingConfirm: String? = null
 
+private fun isSensitiveEntry(e: HistEntry): Boolean {
+    val all = e.q + " " + e.a
+    return PrivacyFirewall.mask(all) != all ||
+        Regex("\\[(PAN|PHONE|AADHAAR|EMAIL|ACCOUNT)\\]").containsMatchIn(all)
+}
+
 private fun localCommand(raw: String): String? {
     val t = normalize(raw).trim()
     val hi = raw.any { it in '\u0900'..'\u097F' }
@@ -1757,13 +1759,30 @@ private fun localCommand(raw: String): String? {
     if (pc != null) {
         pendingConfirm = null
         val tt = t.replace(Regex("[,.।!?\"“”']"), "").trim()
-        val yes = tt == "हाँ मिटाओ" || tt == "हां मिटाओ" || tt == "haan mitao" || tt == "yes delete"
+        val saysYes = listOf("हाँ", "हां", "haan", "yes", "जी").any { tt.startsWith(it) }
+        val saysDel = listOf("मिटा", "हटा", "डिलीट", "डिलिट", "रिमूव", "delete", "mita", "hata", "remove").any { tt.contains(it) }
+        val yes = saysYes && saysDel
         if (pc == "del_history") {
             if (yes) {
                 memory.deleteAllHistory()
                 drive.scheduleSync()
                 clearChat()
                 return r("हिस्ट्री मिटा दी गई।", "History deleted.")
+            }
+            return r("ठीक है, कुछ नहीं मिटाया।", "Okay, nothing was deleted.")
+        }
+        if (pc == "del_sensitive") {
+            if (yes) {
+                var c = 0
+                for (e in memory.historySnapshot()) {
+                    if (isSensitiveEntry(e)) {
+                        memory.deleteHistory(e.ts)
+                        c++
+                    }
+                }
+                drive.scheduleSync()
+                clearChat()
+                return r("$c संवेदनशील बातचीत मिटा दी गईं।", "$c sensitive conversations deleted.")
             }
             return r("ठीक है, कुछ नहीं मिटाया।", "Okay, nothing was deleted.")
         }
@@ -1820,8 +1839,16 @@ private fun localCommand(raw: String): String? {
         return r("Drive सिंक शुरू हो गया, नतीजा नीचे दिखेगा।",
             "Drive sync started, the result will appear below.")
     }
-
-        if (tokens.any { it in HIST_W } && tokens.any { it in DEL_W }) {
+    if (tokens.any { it in listOf("संवेदनशील", "सेंसिटिव", "sensitive") } && tokens.any { it in DEL_W }) {
+        val n = memory.historySnapshot().count { isSensitiveEntry(it) }
+        if (n == 0) return r("कोई संवेदनशील बातचीत नहीं मिली।", "No sensitive conversations found.")
+        pendingConfirm = "del_sensitive"
+        return r(
+            "⚠️ $n संवेदनशील बातचीत मिटेंगी (PAN, फ़ोन, आधार, ईमेल, खाता नंबर वाली), Drive से भी हटेंगी। पक्का मिटाना है तो बोलें: हाँ मिटाओ।",
+            "⚠️ $n sensitive conversations will be deleted, also from Drive. To confirm, say: yes delete."
+        )
+    }
+    if (tokens.any { it in HIST_W } && tokens.any { it in DEL_W }) {
         val n = memory.historyCount()
         if (n == 0) return r("हिस्ट्री पहले से ख़ाली है।", "History is already empty.")
         pendingConfirm = "del_history"
@@ -2075,7 +2102,6 @@ private fun openApp(name: String): Boolean {
         }
         override fun onEvent(eventType: Int, params: Bundle?) {}
     }
-
     private fun restartListeningSoon() {
         if (!prefs.getBoolean("conv", false)) return
         // 🔋 Continuous voice 3 मिनट idle पर अपने आप बंद
@@ -2330,7 +2356,6 @@ while (token == speakToken && track.playbackHeadPosition < totalFrames && guard 
         track.release()
         if (audioTrack === track) audioTrack = null
     }
-
     private fun friendly(e: Exception): String {
         if (e is ApiError) {
             val m = try {
